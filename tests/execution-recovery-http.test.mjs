@@ -10,7 +10,7 @@ const call=(id,name,args)=>reply({content:'',tool_calls:[{id,type:'function',fun
 const blocked=signal=>new Promise((_,reject)=>{if(signal.aborted)reject(signal.reason);else signal.addEventListener('abort',()=>reject(signal.reason),{once:true});});
 async function eventually(read,predicate,timeout=10000){const until=Date.now()+timeout;while(Date.now()<until){const value=await read();if(predicate(value))return value;await new Promise(r=>setTimeout(r,10));}assert.fail('Execution state not reached');}
 
-async function fixture(t,fetchImpl,{maxRetries=0,resources={}}={}){
+async function fixture(t,fetchImpl,{maxRetries=0,resources={},providerType='openai-compatible'}={}){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'daidalis-recovery-http-')),workspace=path.join(root,'workspace');await fs.mkdir(workspace);
   const app=await createStudioServer({dataDir:path.join(root,'data'),seed:false,addDefaultCodexProvider:false,computer:false,evaluator:false,engineering:false,connectors:false,nos3:false,localVm:false,professionalModels:false,professionalRunner:false,modelBackend:false,geospatial:false,orbit42:false,orbitGround:false,stfCase:false,fetchImpl});
   const address=await app.listen({port:0}),base=`http://127.0.0.1:${address.port}`;
@@ -19,13 +19,73 @@ async function fixture(t,fetchImpl,{maxRetries=0,resources={}}={}){
     const response=await fetch(base+route,{method,headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});
     const result=await response.json();assert.ok(response.ok,JSON.stringify(result));return result;
   }
-  const provider=await api('/api/providers',{name:'Fault-injection API',type:'openai-compatible',model:'test',apiKey:'synthetic-key',requestTimeoutMs:1000,maxRetries});
+  const provider=await api('/api/providers',{name:'Fault-injection API',type:providerType,model:'test',apiKey:'synthetic-key',requestTimeoutMs:1000,maxRetries});
   const project=await api('/api/projects',{name:'Recovery HTTP test',folderPath:workspace,resources:{maxAutoResumes:0,maxRunContinuations:0,...resources}});
-  const detail=()=>api('/api/threads/'+project.coordinatorThreadId);
-  const send=async content=>(await api('/api/threads/'+project.coordinatorThreadId+'/messages',{content,providerId:provider.id,permissionMode:'auto'})).run;
-  const finish=(run,timeout)=>eventually(detail,d=>!['queued','running','waiting_approval'].includes(d.runs.find(r=>r.id===run.id)?.status),timeout);
+  const detail=(threadId=project.coordinatorThreadId)=>api('/api/threads/'+threadId);
+  const send=async(content,threadId=project.coordinatorThreadId)=>(await api('/api/threads/'+threadId+'/messages',{content,providerId:provider.id,permissionMode:'auto'})).run;
+  const finish=(run,timeout)=>eventually(()=>detail(run.threadId),d=>!['queued','running','waiting_approval'].includes(d.runs.find(r=>r.id===run.id)?.status),timeout);
   return {app,api,provider,project,workspace,detail,send,finish};
 }
+
+const partialText='Report cut short';
+for(const [providerType,reason,response] of [
+  ['openai-compatible','length',{choices:[{finish_reason:'length',message:{role:'assistant',content:partialText}}]}],
+  ['openai-responses','max_output_tokens',{status:'incomplete',incomplete_details:{reason:'max_output_tokens'},output:[{type:'message',role:'assistant',status:'incomplete',content:[{type:'output_text',text:partialText}]}]}],
+  ['anthropic','max_tokens',{type:'message',role:'assistant',stop_reason:'max_tokens',content:[{type:'text',text:partialText}]}],
+  ['ollama','length',{done:true,done_reason:'length',message:{role:'assistant',content:partialText}}]
+])test(`HTTP output limit interrupts the worker using ${providerType} and retains partial text`,async t=>{
+  let requests=0;
+  const f=await fixture(t,async()=>{requests++;return Response.json(response);},{providerType,maxRetries:1,resources:{maxRunContinuations:1}});
+  const worker=await f.api(`/api/projects/${f.project.id}/threads`,{title:'Draft report'});
+  const run=await f.send('Write the report',worker.id),detail=await f.finish(run),finished=detail.runs.find(r=>r.id===run.id);
+  assert.equal(finished.status,'interrupted');assert.equal(finished.stopReason,'model-output-limit');
+  assert.ok(finished.error.includes(reason));assert.equal(finished.result,partialText);assert.equal(requests,1);
+  const messages=detail.messages.filter(m=>m.runId===run.id&&m.type==='runtime.message');
+  assert.deepEqual(messages.map(m=>[m.content,m.metadata.phase]),[[partialText,'incomplete']]);
+  assert.equal(detail.events.find(e=>e.type==='sdk.model.incomplete')?.data.reason,reason);
+  assert.ok(!detail.events.some(e=>['agent.completed','sdk.model.completed','tool.started'].includes(e.type)));
+  const receipt=(await f.detail()).messages.find(m=>m.type==='thread.result'&&m.metadata.runId===run.id);
+  assert.equal(receipt.metadata.status,'interrupted');
+  const saved=JSON.parse(await fs.readFile(path.join(f.app.store.dataDir,'sdk-sessions',finished.runtimeSessionId+'.json'),'utf8'));
+  assert.ok(saved.items.some(i=>i.role==='assistant'&&i.status==='incomplete'&&i.content[0].text===partialText));
+});
+
+test('HTTP output limit does not execute a cut-off tool call and permits manual continuation',async t=>{
+  const requests=[];
+  const f=await fixture(t,async(_url,options)=>{
+    requests.push(JSON.parse(options.body));
+    if(requests.length===1)return call('saved-tool','write_file',{path:'saved.txt',content:'prior result'});
+    if(requests.length===2)return Response.json({choices:[{finish_reason:'length',message:{role:'assistant',content:partialText,tool_calls:[{id:'cut-off',type:'function',function:{name:'write_file',arguments:'{"path":"cut-off.txt"'}}]}}]});
+    return reply({content:'Continued from partial text'});
+  });
+  const first=await f.send('Write the report'),before=await f.finish(first),interrupted=before.runs.find(r=>r.id===first.id);
+  assert.equal(interrupted.status,'interrupted',interrupted.error);assert.equal(requests.length,2);
+  assert.equal(before.events.filter(e=>e.type==='tool.started').length,1);
+  const next=await f.send('Continue'),after=await f.finish(next),finished=after.runs.find(r=>r.id===next.id);
+  assert.equal(finished.status,'completed');assert.equal(finished.runtimeSessionId,interrupted.runtimeSessionId);
+  assert.equal(requests.length,3);
+  assert.ok(requests[2].messages.some(m=>m.role==='tool'&&m.tool_call_id==='saved-tool'));
+  assert.ok(requests[2].messages.some(m=>m.role==='assistant'&&m.content===partialText));
+  assert.ok(!requests[2].messages.some(m=>m.tool_calls?.some(c=>c.id==='cut-off')));
+  assert.equal(after.events.filter(e=>e.type==='tool.started').length,1);
+});
+
+test('HTTP normal stops still complete, with and without a preceding tool call',async t=>{
+  let requests=0;
+  const f=await fixture(t,async()=>{
+    if(++requests===2)return Response.json({choices:[{finish_reason:'tool_calls',message:{role:'assistant',content:'Saving evidence',tool_calls:[{id:'save-evidence',type:'function',function:{name:'write_file',arguments:JSON.stringify({path:'report.txt',content:'saved'})}}]}}]});
+    return Response.json({choices:[{finish_reason:'stop',message:{role:'assistant',content:'Full report'}}]});
+  });
+  for(const expectedRequests of [1,3]){
+    const run=await f.send('Write the report'),detail=await f.finish(run),finished=detail.runs.find(r=>r.id===run.id);
+    assert.equal(finished.status,'completed');assert.equal(finished.stopReason,undefined);assert.equal(finished.result,'Full report');
+    assert.equal(requests,expectedRequests);
+    const events=detail.events.filter(e=>e.runId===run.id);
+    assert.ok(events.some(e=>e.type==='agent.completed'));
+    assert.equal(events.filter(e=>e.type==='tool.completed').length,expectedRequests===1?0:1);
+  }
+  assert.equal(await fs.readFile(path.join(f.workspace,'report.txt'),'utf8'),'saved');
+});
 
 for(const failure of ['429','timeout'])test(`HTTP run recovers from ${failure} without replaying an already completed write`,async t=>{
   let attempts=0;const requests=[];
