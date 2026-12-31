@@ -114,6 +114,17 @@ export function createSdkRuntime({providers,dataDir,loadAgents=()=>import('@open
           event('sdk.model.started','Official Runner requested a model response',{modelTurns,totalTurnBudget});
           const response=await providers.complete(options.providerId,{messages:itemsToMessages(request.input,request.systemInstructions||''),tools:request.tools.map(t=>({name:t.name,description:t.description,parameters:t.parameters})),signal:request.signal||signal,workspace:options.workspace,onEvent:options.onEvent,...(options.model?{model:options.model}:{}),...(options.baseUrl?{baseUrl:options.baseUrl}:{}),...(options.apiKey?{apiKey:options.apiKey}:{})});
           if(signal.aborted)throw Error('Cancelled');
+          if(response.outputLimitReason){
+            // Stop before Runner can schedule tool calls from an incomplete response.
+            event('sdk.model.incomplete','Model reached its output limit',{reason:response.outputLimitReason,usage:response.usage||null});
+            if(response.content){
+              const id='msg_'+randomUUID();
+              checkpointItems.push({id,type:'message',role:'assistant',status:'incomplete',content:[{type:'output_text',text:response.content}]});
+              await session.checkpoint(checkpointItems);
+              options.onMessage?.({id,text:response.content,phase:'incomplete',partial:false});
+            }
+            throw Object.assign(Error(response.outputLimitReason),{code:'MODEL_OUTPUT_LIMIT',partialContent:response.content});
+          }
           event('sdk.model.completed','Model response received',{usage:response.usage||null});
           const output=[];if(response.content)output.push({id:'msg_'+randomUUID(),type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text:response.content}]});
           output.push(...(response.toolCalls||[]).map(c=>({type:'function_call',callId:c.id||'call_'+randomUUID(),name:c.name,arguments:JSON.stringify(c.args||{}),status:'completed'})));
@@ -138,7 +149,8 @@ export function createSdkRuntime({providers,dataDir,loadAgents=()=>import('@open
         do{if(signal.aborted)throw Error('Cancelled');event('sdk.turn.started','Official Agents SDK turn started',{sessionId,maxTurns:turnBudget,continuations,continuationBudget});result=await runner.run(agent,input,{session,signal,maxTurns:turnBudget,stream:true});
           try{for await(const _event of result){/* Official SDK owns all model/tool scheduling. */}await result.completed;}
           catch(error){
-            const history=copy(result.state.history),known=new Set(history.filter(i=>i.type==='function_call_result').map(i=>i.callId));
+            // Runner never received the incomplete response; keep the checkpoint that includes it.
+            const history=copy(error.code==='MODEL_OUTPUT_LIMIT'?checkpointItems:result.state.history),known=new Set(history.filter(i=>i.type==='function_call_result').map(i=>i.callId));
             // A batch may fail before Runner appends an already completed result.
             for(const item of checkpointItems.filter(i=>i.type==='function_call_result'&&!known.has(i.callId)))if(history.some(i=>i.type==='function_call'&&i.callId===item.callId))history.push(item);
             await session.finish(interruptedHistory(history));

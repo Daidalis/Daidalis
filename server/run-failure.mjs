@@ -1,4 +1,5 @@
 export function describeRuntimeFailure(error,events=[]){
+  if(error.code==='MODEL_OUTPUT_LIMIT')return `模型达到输出长度限制（${error.message}）。已有内容和执行记录仍保留，可在此线程继续。`;
   if(error.code==='MODEL_RECOVERY_TIMEOUT'){
     const reason=error.recoveryStopReason==='retry-after-exceeds-budget'?'服务端要求的等待时间超过本次恢复预算。':error.recoveryStopReason==='backoff-exceeds-budget'?'剩余恢复时间不足以等待下一次重试。':'已达到本次连接恢复时限。';
     return `模型连接恢复未完成。${reason}${error.attempts?`已尝试 ${error.attempts} 次。`:''}已有文件和执行记录仍保留，可稍后在此线程继续。`;

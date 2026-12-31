@@ -75,8 +75,9 @@ export function createProviderManager({store,fetchImpl=globalThis.fetch,codexPat
     if(p.type!=='ollama'&&!resolvedKey)throw new Error(`Provider is not configured. Set ${p.keyEnv||'an API key in Settings'}.`);
     if(p.type==='openai-compatible') {
       const response=await new OpenAI({apiKey:resolvedKey,organization:null,project:null,baseURL:p.baseUrl,fetch:fetchImpl,maxRetries:0,timeout:requestPolicy(p).requestTimeoutMs}).chat.completions.create({model:p.model,messages:messages.flatMap(m=>[toChat(m),...(m.images?.length?[{role:'user',content:[{type:'text',text:'Actual screenshot returned by the preceding computer tool.'},...m.images.map(i=>({type:'image_url',image_url:{url:`data:${i.mediaType};base64,${i.data}`}}))]}]:[])]),...(tools.length?{tools:tools.map(t=>({type:'function',function:{name:t.name,description:t.description,parameters:t.parameters}})),tool_choice:'auto'}:{})},{signal});
-      const message=response.choices?.[0]?.message;if(!message)throw new Error('Provider returned no assistant message');
-      return {content:typeof message.content==='string'?redact(message.content):'',toolCalls:callsChat(message),...(response.usage?{usage:{inputTokens:response.usage.prompt_tokens,outputTokens:response.usage.completion_tokens,totalTokens:response.usage.total_tokens}}:{})};
+      const choice=response.choices?.[0],message=choice?.message;if(!message)throw new Error('Provider returned no assistant message');
+      const outputLimitReason=choice.finish_reason==='length'?choice.finish_reason:null;
+      return {content:typeof message.content==='string'?redact(message.content):'',toolCalls:outputLimitReason?[]:callsChat(message),...(outputLimitReason?{outputLimitReason}:{}),...(response.usage?{usage:{inputTokens:response.usage.prompt_tokens,outputTokens:response.usage.completion_tokens,totalTokens:response.usage.total_tokens}}:{})};
     }
     if(p.type==='openai-responses') {
       const instructions=messages.filter(m=>m.role==='system').map(m=>m.content).join('\n');
@@ -87,8 +88,8 @@ export function createProviderManager({store,fetchImpl=globalThis.fetch,codexPat
         return [{role:m.role,content:m.content}];
       });
       const response=await new OpenAI({apiKey:resolvedKey,organization:null,project:null,baseURL:p.baseUrl,fetch:fetchImpl,maxRetries:0,timeout:requestPolicy(p).requestTimeoutMs}).responses.create({model:p.model,instructions,input,store:false,include:['reasoning.encrypted_content'],...(tools.length?{tools:tools.map(t=>({type:'function',name:t.name,description:t.description,parameters:t.parameters,strict:false}))}:{})},{signal});
-      const output=response.output||[];
-      return {content:redact(output.filter(x=>x.type==='message').flatMap(x=>x.content||[]).filter(x=>x.type==='output_text').map(x=>x.text).join('\n')),toolCalls:output.filter(x=>x.type==='function_call').map(c=>({id:c.call_id||c.id,name:c.name,args:parseArgs(c.arguments)})),responseItems:output,...(response.usage?{usage:response.usage}:{})};
+      const output=response.output||[],outputLimitReason=response.status==='incomplete'&&response.incomplete_details?.reason==='max_output_tokens'?response.incomplete_details.reason:null;
+      return {content:redact(output.filter(x=>x.type==='message').flatMap(x=>x.content||[]).filter(x=>x.type==='output_text').map(x=>x.text).join('\n')),toolCalls:outputLimitReason?[]:output.filter(x=>x.type==='function_call').map(c=>({id:c.call_id||c.id,name:c.name,args:parseArgs(c.arguments)})),responseItems:output,...(outputLimitReason?{outputLimitReason}:{}),...(response.usage?{usage:response.usage}:{})};
     }
     if(p.type==='anthropic') {
       const am=[];
@@ -100,11 +101,13 @@ export function createProviderManager({store,fetchImpl=globalThis.fetch,codexPat
         const previous=am.at(-1);if(previous?.role===role)previous.content.push(...content);else am.push({role,content});
       }
       const response=await new Anthropic({apiKey:resolvedKey,openTelemetry:false,baseURL:p.baseUrl.replace(/\/v1\/?$/,''),fetch:fetchImpl,maxRetries:0,timeout:requestPolicy(p).requestTimeoutMs,defaultHeaders:{'anthropic-version':'2023-06-01','x-api-key':resolvedKey,authorization:null}}).messages.create({model:p.model,max_tokens:4096,system:messages.filter(m=>m.role==='system').map(m=>m.content).join('\n'),messages:am,...(tools.length?{tools:tools.map(t=>({name:t.name,description:t.description,input_schema:t.parameters}))}:{})},{signal});
-      return {content:redact((response.content||[]).filter(c=>c.type==='text').map(c=>c.text).join('\n')),toolCalls:(response.content||[]).filter(c=>c.type==='tool_use').map(c=>({id:c.id,name:c.name,args:c.input})),...(response.usage?{usage:{inputTokens:response.usage.input_tokens,outputTokens:response.usage.output_tokens,totalTokens:(response.usage.input_tokens||0)+(response.usage.output_tokens||0)}}:{})};
+      const outputLimitReason=response.stop_reason==='max_tokens'?response.stop_reason:null;
+      return {content:redact((response.content||[]).filter(c=>c.type==='text').map(c=>c.text).join('\n')),toolCalls:outputLimitReason?[]:(response.content||[]).filter(c=>c.type==='tool_use').map(c=>({id:c.id,name:c.name,args:c.input})),...(outputLimitReason?{outputLimitReason}:{}),...(response.usage?{usage:{inputTokens:response.usage.input_tokens,outputTokens:response.usage.output_tokens,totalTokens:(response.usage.input_tokens||0)+(response.usage.output_tokens||0)}}:{})};
     }
     if(p.type==='ollama') {
       const response=await post(p,'api/chat',{model:p.model,stream:false,messages:messages.map(m=>({...toChat(m),...(m.images?.length?{images:m.images.map(i=>i.data)}:{})})),...(tools.length?{tools:tools.map(t=>({type:'function',function:t}))}:{})},{signal,headers:key(p)?{authorization:`Bearer ${key(p)}`}:{}});
-      return {content:redact(response.message?.content||''),toolCalls:callsChat(response.message||{})};
+      const outputLimitReason=response.done_reason==='length'?response.done_reason:null;
+      return {content:redact(response.message?.content||''),toolCalls:outputLimitReason?[]:callsChat(response.message||{}),...(outputLimitReason?{outputLimitReason}:{})};
     }
     throw new Error('Unsupported provider type');
   }
