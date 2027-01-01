@@ -191,7 +191,7 @@ export function createClaudeRuntime({sdkLoader=defaultSdkLoader,configDir:factor
       const guard=guardDecision(name,args,ctx.mcpServer);if(guard)return guard;
       if(name==='AskUserQuestion'){
         const questions=args.questions;if(!Array.isArray(questions)||!questions.length)return {behavior:'deny',message:'问题格式无效'};
-        const response=options.requestUserInput?await withAbort(options.requestUserInput(questions),signal):null;
+        const response=options.requestUserInput?await withAbort(options.requestUserInput(questions,{signal}),signal):null;
         const answers=questionAnswers(questions,response);
         return answers?{behavior:'allow',updatedInput:{...args,answers}}:{behavior:'deny',message:'用户未回答或已取消问题。'};
       }

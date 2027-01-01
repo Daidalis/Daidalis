@@ -91,16 +91,27 @@ export function createEngine({store,providers,emit,computer,engineering,engineer
   function readThread(threadId,projectId,limit=30){const thread=store.get('threads',threadId);if(!thread||thread.projectId!==projectId)throw new Error('Thread not found in this project');return {thread:overview(thread),messages:store.data.messages.filter(m=>m.threadId===threadId).slice(-Math.min(100,Math.max(1,Number(limit)||30))),artifacts:store.data.artifacts.filter(a=>a.threadId===threadId),childThreads:store.data.threads.filter(t=>t.parentThreadId===threadId).map(overview),evidence:store.data.events.filter(e=>e.projectId===projectId&&store.get('runs',e.runId)?.threadId===threadId&&e.type==='tool.completed').slice(-60).map(e=>({eventId:e.id,runId:e.runId,tool:e.data?.tool,resultPreview:JSON.stringify(e.data?.result??null).slice(0,1600),previewOnly:true}))};}
   function requestApproval({runId,projectId,agentId,tool,args,signal,kind}) {
     if(signal?.aborted)return Promise.resolve(false);
-    if(runId&&!active.has(runId))return Promise.resolve(false);
+    const runSignal=active.get(runId)?.controller.signal;
+    if(runId&&!runSignal)return Promise.resolve(false);
     const approval=redactPublicValue({id:id('approval'),runId:runId||null,threadId:store.get('runs',runId)?.threadId||null,projectId,tool,args,...(kind?{kind}:{}),status:'pending',createdAt:now()},redact);store.add('approvals',approval);
     const run=store.get('runs',runId);if(run&&LIVE.has(run.status)){run.status='waiting_approval';store.save();}
     if(agentId)store.patch('agents',agentId,{status:'waiting_approval'});
-    emit({projectId,runId,type:'approval.requested',message:`Approval required: ${tool}`,data:approval});
-    return new Promise(resolve=>{
+    const result=new Promise(resolve=>{
       let settled=false;
-      const done=decision=>{if(settled)return;settled=true;clearTimeout(timer);pending.delete(approval.id);signal?.removeEventListener('abort',abort);if(approval.status==='pending')approval.status=signal?.aborted?'cancelled':decision?'approved':'rejected';if(agentId){const a=store.get('agents',agentId);if(a?.status==='waiting_approval')a.status=signal?.aborted?'cancelled':'running';}if(run?.status==='waiting_approval'&&!store.data.approvals.some(a=>a.runId===runId&&a.status==='pending'))run.status='running';store.save();resolve(decision);};
-      const abort=()=>done(false);const timer=setTimeout(()=>{approval.status='expired';done(false);},10*60*1000);timer.unref();pending.set(approval.id,{done,approval,args});signal?.addEventListener('abort',abort,{once:true});
+      const done=decision=>{
+        if(settled)return;settled=true;clearTimeout(timer);pending.delete(approval.id);signal?.removeEventListener('abort',abort);
+        if(approval.status==='pending')approval.status=signal?.aborted?'cancelled':decision?'approved':'rejected';
+        if(!store.data.approvals.some(a=>a.runId===runId&&a.status==='pending')){
+          const agent=agentId&&store.get('agents',agentId);
+          if(agent?.status==='waiting_approval')agent.status=runSignal?.aborted?'cancelled':'running';
+          if(run?.status==='waiting_approval')run.status='running';
+        }
+        store.save();resolve(decision);
+      };
+      const abort=()=>done(false);const timer=setTimeout(()=>{approval.status='expired';done(false);},10*60*1000);timer.unref();pending.set(approval.id,{done,approval,args,signal});signal?.addEventListener('abort',abort,{once:true});
     });
+    emit({projectId,runId,type:'approval.requested',message:`Approval required: ${tool}`,data:approval});
+    return result;
   }
   function inputAnswers(questions,input) {
     if(!Array.isArray(questions)||!questions.length||questions.length>20||!input||typeof input!=='object'||Array.isArray(input))throw new Error('请回答运行时提出的问题。');
@@ -113,7 +124,13 @@ export function createEngine({store,providers,emit,computer,engineering,engineer
       result[key]={answers:values.map(v=>v.trim())};
     }return result;
   }
-  function decideApproval(approvalId,decision,answers) {const p=pending.get(approvalId);if(!p)throw new Error('Approval is no longer pending');const value=decision==='approve'?(p.approval.kind==='question'?inputAnswers(p.args.questions,answers):true):false;p.approval.status=decision==='approve'?'approved':'rejected';p.done(value);emit({projectId:p.approval.projectId,runId:p.approval.runId,type:'approval.decided',message:p.approval.status,data:p.approval});return p.approval;}
+  function decideApproval(approvalId,decision,answers) {
+    const p=pending.get(approvalId);
+    // A composed signal can be aborted before its abort event is dispatched.
+    if(!p||p.signal?.aborted){p?.done(false);throw new Error('Approval is no longer pending');}
+    const value=decision==='approve'?(p.approval.kind==='question'?inputAnswers(p.args.questions,answers):true):false;
+    p.approval.status=decision==='approve'?'approved':'rejected';p.done(value);emit({projectId:p.approval.projectId,runId:p.approval.runId,type:'approval.decided',message:p.approval.status,data:p.approval});return p.approval;
+  }
   const runtime=createToolRuntime({store,emit,requestApproval,computer,engineering,engineeringState,engineeringPlan,professionalModels,geospatialJobs,orbit42Jobs,orbitGroundJobs,connectors,nos3,modelBackend,waitForJob,waitProfessionalJob,prepareProfessionalEnvironment,waitGeospatialJob,prepareGeospatialEnvironment,waitOrbit42Job,waitOrbitGroundJob,prepareEnvironment,commandExecutor,webFetcher,webSearch,assetFetcher,disabledTools,hideUnavailableTools,getPermissionMode:ctx=>{const run=store.get('runs',ctx.runId);return run?.projectId===ctx.projectId&&run.permissionMode==='auto'?'auto':'manual';},delegate:startThread,listThreads,readThread,steerThread:steer,waitThreads:coordination.waitThreads,reviewTaskResults:coordination.reviewTaskResults,routeUserMessage,taskAssignments:coordination.assignments,assertWriteOwnership:coordination.assertWriteOwnership,assertWorkOwnership:coordination.assertWorkOwnership});
   async function prepareEnvironment(args,ctx){
     if(!nos3)throw new Error('NOS3 execution service unavailable');
@@ -288,7 +305,7 @@ export function createEngine({store,providers,emit,computer,engineering,engineer
       onMessage:publicMessage,
       onEvent:event=>{if(!event||typeof event.type!=='string'||event.type.toLowerCase().includes('reasoning')||event.type.toLowerCase().includes('thinking')||(name==='codex-app-server'&&event.data?.native===false&&['tool.started','tool.completed'].includes(event.type)))return;let data;try{data=JSON.parse(redact(JSON.stringify(event.data||{})));}catch{data={};}if(event.type==='sdk.model.started')run.modelRequests=(run.modelRequests||0)+1;if(event.type==='model.request.started')run.modelAttempts=(run.modelAttempts||0)+1;if(event.type==='sdk.turn.continued')run.continuationCount=data.continuations;if(name==='claude-agent-sdk'&&event.type==='runtime.permission_mode'){run.nativePermissionMode=typeof data.effectivePermissionMode==='string'?data.effectivePermissionMode:null;run.nativeAutoAvailable=data.autoModeAvailable===true;run.permissionNotice=run.permissionMode==='auto'&&!run.nativeAutoAvailable?(run.nativePermissionMode?'Claude 当前使用 '+run.nativePermissionMode+' 模式，未启用 Auto；需要批准的操作会询问。':'Claude 尚未确认 Auto 可用；需要批准的操作会询问。'):null;store.save();}emit({projectId:ctx.projectId,runId:ctx.runId,type:event.type,message:redact(event.message||event.type),data:{...data,agentId:agent.id,threadId:thread.id,runtime:name}});},
       requestApproval:({tool,args,signal})=>requestApproval({...ctx,tool,args,signal:signal||ctx.signal}),
-      requestUserInput:questions=>requestApproval({...ctx,tool:'runtime.user-input',args:{questions},kind:'question'}).then(value=>value||null)
+      requestUserInput:(questions,{signal=ctx.signal}={})=>requestApproval({...ctx,tool:'runtime.user-input',args:{questions},kind:'question',signal}).then(value=>value||null)
     });
     state.runtimeHandle=handle;await forwardSteering(state);
     let result;

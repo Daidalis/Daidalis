@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createStore} from '../server/store.mjs';
 import {createEngine} from '../server/engine.mjs';
+import {createClaudeRuntime} from '../server/runtimes/claude.mjs';
 import {TOOL_DEFINITIONS} from '../server/tools.mjs';
 import {legacyExecutionContract,legacyToolNamespace} from '../shared/legacy-names.mjs';
 
@@ -26,7 +27,7 @@ async function fixture(t,handler,options={}){
     const store=createStore({dataDir,seed:false});
     if(!store.get('providers','api-profile'))store.add('providers',{id:'api-profile',name:'Custom Responses fixture',type:'openai-responses',baseUrl:'https://example.test/v1',model:'fixture-model'});
     const providers={getConfig:id=>structuredClone(store.get('providers',id)),list:()=>store.data.providers.map(p=>({...p,configured:true})),redact:value=>String(value),complete(){throw new Error('The engine must use the runtime adapter, never a custom inner model loop');}};
-    const engine=createEngine({store,providers,emit:e=>events.push(e),runtimeAdapters:adapters,autoResumeDebounceMs:5,runTimeoutMs:options.runTimeoutMs??5000});engines.push(engine);return {store,engine};
+    const engine=createEngine({store,providers,emit:e=>events.push(e),runtimeAdapters:{...adapters,...options.runtimeAdapters?.(root)},autoResumeDebounceMs:5,runTimeoutMs:options.runTimeoutMs??5000});engines.push(engine);return {store,engine};
   }
   const initial=open(),project=initial.store.createProject({name:'Native runtime integration',resources:{maxAutoResumes:0}}),thread=initial.store.get('threads',project.coordinatorThreadId);
   t.after(async()=>{await Promise.allSettled(engines.map(e=>e.close()));await fs.rm(root,{recursive:true,force:true});});
@@ -69,6 +70,103 @@ test('Native questions return validated human answers; rejected questions do not
   const h=await fixture(t,async({options})=>{answers.push(await options.requestUserInput(questions));return {content:'Recorded the actual human response.'};});
   const first=h.engine.start({threadId:h.thread.id,providerId:'codex-local',content:'Resolve an interface choice'});await eventually(()=>h.store.data.approvals.some(a=>a.status==='pending'));const approval=h.store.data.approvals.at(-1);assert.equal(approval.kind,'question');assert.throws(()=>h.engine.decideApproval(approval.id,'approve',{architecture:{answers:['Invented answer']}}),/选项/);assert.equal(approval.status,'pending');h.engine.decideApproval(approval.id,'approve',{architecture:{answers:['CAN']}});await eventually(()=>!h.engine.active.has(first.run.id));assert.deepEqual(answers[0],{architecture:{answers:['CAN']}});
   const second=h.engine.start({threadId:h.thread.id,providerId:'codex-local',content:'Ask again'});await eventually(()=>h.store.data.approvals.at(-1)?.status==='pending');h.engine.decideApproval(h.store.data.approvals.at(-1).id,'reject');await eventually(()=>!h.engine.active.has(second.run.id));assert.equal(answers[1]||null,null);
+});
+
+async function claudeQuestionFixture(t){
+  const segments=[];
+  const interrupted={type:'result',subtype:'error_during_execution',is_error:true,errors:['interrupted']};
+  const h=await fixture(t,null,{runtimeAdapters:root=>({'claude-agent-sdk':createClaudeRuntime({configDir:path.join(root,'claude'),sdkLoader:async()=>({
+    tool(){return {};},createSdkMcpServer(){return {};},query({options}){
+      const result=deferred(),requests=[];
+      segments.push({options,requests,complete:()=>result.resolve({type:'result',subtype:'success',result:'Continued.'})});
+      return {async *[Symbol.asyncIterator](){yield {type:'system',subtype:'init',session_id:'fixture-claude',permissionMode:'default'};yield await result.promise;},
+        async interrupt(){for(const {controller} of requests)controller.abort();await Promise.all(requests.map(r=>r.reply));result.resolve(interrupted);},
+        close(){result.resolve(interrupted);}};
+    }
+  })})})});
+  h.store.patch('providers','claude-local',{apiKey:'synthetic-key'});
+  const {run}=h.engine.start({threadId:h.thread.id,providerId:'claude-local',content:'Ask a question',permissionMode:'manual'});
+  const agent=h.store.data.agents.find(a=>a.runId===run.id);
+  async function segment(index){await eventually(()=>segments[index]||run.finishedAt,'Claude SDK segment '+index);assert.ok(segments[index],run.error);return segments[index];}
+  async function request(segment,name,args,onAbort){
+    const index=h.store.data.approvals.length,controller=new AbortController();
+    if(onAbort)controller.signal.addEventListener('abort',onAbort,{once:true});
+    const reply=segment.options.canUseTool(name,args,{signal:controller.signal,toolUseID:'fixture-'+index});
+    segment.requests.push({controller,reply});
+    await eventually(()=>h.store.data.approvals[index]?.status==='pending','pending '+name);
+    return {approval:h.store.data.approvals[index],controller,reply};
+  }
+  const ask=(segment,question,onAbort)=>request(segment,'AskUserQuestion',{questions:[{question,header:'Interface',options:[{label:'CAN'},{label:'Ethernet'}]}]},onAbort);
+  return {...h,run,agent,segment,request,ask};
+}
+
+test('Claude question request interrupted by steering stops waiting and cannot consume a late answer',async t=>{
+  const h=await claudeQuestionFixture(t),first=await h.segment(0),old=await h.ask(first,'Which bus?');
+  assert.equal(h.run.status,'waiting_approval');
+  const steering=h.engine.steer({threadId:h.thread.id,content:'Skip that question and continue'}).steering;
+  const resumed=await h.segment(1);
+  assert.equal(resumed.options.resume,'fixture-claude');
+  assert.equal(resumed.options.abortController.signal.aborted,false);
+  const afterResume={callback:(await old.reply).behavior,run:h.run.status,agent:h.agent.status,question:old.approval.status};
+  assert.deepEqual(afterResume,{callback:'deny',run:'running',agent:'running',question:'cancelled'});
+
+  const next=await h.ask(resumed,'Which bus?');
+  assert.throws(()=>h.engine.decideApproval(old.approval.id,'approve',{'Which bus?':{answers:['CAN']}}),/no longer pending/);
+  assert.equal(old.approval.status,'cancelled');
+  assert.equal(next.approval.status,'pending');
+  assert.equal(h.run.status,'waiting_approval');
+  h.engine.decideApproval(next.approval.id,'approve',{'Which bus?':{answers:['Ethernet']}});
+  const reply=await next.reply;
+  assert.equal(reply.behavior,'allow');
+  assert.deepEqual(reply.updatedInput.answers,{'Which bus?':'Ethernet'});
+  assert.equal(h.run.status,'running');
+  assert.equal(h.agent.status,'running');
+  assert.equal(next.approval.status,'approved');
+  resumed.complete();
+  await eventually(()=>h.run.finishedAt&&steering.status==='delivered','resumed Claude run completion');
+  assert.equal(h.run.status,'completed',h.run.error);
+  assert.equal(h.run.result,'Continued.');
+});
+
+test('Claude question request abort wins a same-dispatch reply without clearing another approval',async t=>{
+  const h=await claudeQuestionFixture(t),segment=await h.segment(0);
+  let replyError,old;
+  // Register before canUseTool composes its signal, so the reply runs before the
+  // derived signal dispatches its own abort event.
+  old=await h.ask(segment,'Which bus?',()=>{
+    try{h.engine.decideApproval(old.approval.id,'approve',{'Which bus?':{answers:['CAN']}});}
+    catch(error){replyError=error;}
+  });
+  const other=await h.request(segment,'Write',{file_path:'fixture.txt',content:'proposed content'});
+  old.controller.abort();
+  assert.equal((await old.reply).behavior,'deny');
+  assert.match(replyError?.message||'',/no longer pending/);
+  assert.equal(old.approval.status,'cancelled');
+  assert.equal(segment.options.abortController.signal.aborted,false);
+  assert.equal(other.controller.signal.aborted,false);
+  assert.equal(other.approval.status,'pending');
+  assert.equal(h.run.status,'waiting_approval');
+  assert.equal(h.agent.status,'waiting_approval');
+  h.engine.decideApproval(other.approval.id,'approve');
+  assert.equal((await other.reply).behavior,'allow');
+  assert.equal(h.run.status,'running');
+  assert.equal(h.agent.status,'running');
+  segment.complete();
+  await eventually(()=>h.run.finishedAt,'Claude run completion');
+  assert.equal(h.run.status,'completed',h.run.error);
+});
+
+test('Claude question request also stops when the entire run is cancelled',async t=>{
+  const h=await claudeQuestionFixture(t),segment=await h.segment(0),question=await h.ask(segment,'Which bus?');
+  h.engine.cancel(h.run.id);
+  await eventually(()=>h.run.finishedAt,'cancelled Claude run completion');
+  assert.equal((await question.reply).behavior,'deny');
+  assert.equal(segment.options.abortController.signal.aborted,true);
+  assert.equal(question.controller.signal.aborted,false);
+  assert.equal(question.approval.status,'cancelled');
+  assert.equal(h.run.status,'cancelled');
+  assert.equal(h.agent.status,'cancelled');
+  assert.throws(()=>h.engine.decideApproval(question.approval.id,'approve',{'Which bus?':{answers:['CAN']}}),/no longer pending/);
 });
 
 test('Cross-runtime workers start asynchronously with independent sessions and inherited, non-elevatable permission',async t=>{
