@@ -15,6 +15,7 @@ import {createClaudeRuntime} from '../server/runtimes/claude.mjs';
 import {createRuntimeManager} from '../server/runtimes/index.mjs';
 import {createStore} from '../server/store.mjs';
 import {createEngine} from '../server/engine.mjs';
+import {createProviderManager} from '../server/providers.mjs';
 import {legacyToolNamespace} from '../shared/legacy-names.mjs';
 
 const require=createRequire(import.meta.url),SID='c118ab5d-0832-4819-9db7-f6ba834105c7';
@@ -418,6 +419,74 @@ test('actual native SDK loop executes builtin Write and in-process engineering M
   finally{clearTimeout(timer);turn.cancel();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 });
 
+
+test('Claude does not retire a session on lookalike or unconfirmed resume errors',async t=>{
+ const folder=await fs.realpath(await workspace(t)),text='No conversation found with session ID: '+SID;
+ const missing={type:'result',subtype:'error_during_execution',is_error:true,num_turns:0,session_id:SID,errors:[text]};
+ for(const [label,sessionId,messages] of [
+  ['fresh query',undefined,[missing]],
+  ['different ID',SID,[{...missing,errors:['No conversation found with session ID: 00000000-0000-0000-0000-000000000000']}]],
+  ['model-side failure',SID,[{...success(text),is_error:true}]],
+  ['after successful init',SID,[{type:'system',subtype:'init',session_id:SID},missing]],
+  ['network failure',SID,[new Error('Network connection failed')]],
+ ]){
+  const h=harness(async function*(){for(const message of messages){if(message instanceof Error)throw message;yield message;}},{configDir:path.join(folder,'private')});
+  await assert.rejects(h.runtime.startTurn({...h.options,workspace:folder,sessionId}).completion,error=>{
+   assert.equal(error.code,undefined,label);assert.match(error.message,/No conversation found|Network connection failed/);return true;
+  });
+ }
+});
+
+test('Claude missing transcript retires only the saved session and recovers on the next user turn',{timeout:90000},async t=>{
+ const folder=await fs.realpath(await workspace(t)),dataDir=path.join(folder,'data'),configDir=path.join(dataDir,'runtime-sessions','claude'),home=path.join(folder,'home');
+ await fs.mkdir(home);
+ const requests=[],resumes=[],events=[],seed='Keep the original public requirement.',reply='Original public answer.';
+ let response=reply;
+ const server=http.createServer(async(req,res)=>{
+  let raw='';for await(const chunk of req)raw+=chunk;
+  if(req.url.includes('count_tokens')){res.setHeader('content-type','application/json');res.end('{"input_tokens":100}');return;}
+  if(!req.url.startsWith('/v1/messages')){res.writeHead(404).end();return;}
+  const body=JSON.parse(raw);requests.push(body);
+  const message={id:'msg_recovery_'+requests.length,type:'message',role:'assistant',model:body.model,content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:100,output_tokens:0}};
+  res.setHeader('content-type','text/event-stream');
+  const send=(type,data={})=>res.write('event: '+type+'\ndata: '+JSON.stringify({type,...data})+'\n\n');
+  send('message_start',{message});send('content_block_start',{index:0,content_block:{type:'text',text:''}});
+  send('content_block_delta',{index:0,delta:{type:'text_delta',text:response}});send('content_block_stop',{index:0});
+  send('message_delta',{delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:20}});send('message_stop');res.end();
+ });
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ const runtime=createClaudeRuntime({configDir,sdkLoader:async()=>({...installedSdk,z,query(input){
+  resumes.push(input.options.resume);Object.assign(input.options.env,{HOME:home,USERPROFILE:home,XDG_CONFIG_HOME:home});return installedSdk.query(input);
+ }})});
+ const store=createStore({dataDir,seed:false}),providers=createProviderManager({store}),project=store.createProject({name:'Local recovery fixture',resources:{maxAutoResumes:0}});
+ const threadId=project.coordinatorThreadId,thread=store.get('threads',threadId);
+ const providerId=providers.create({type:'claude-agent',name:'Offline Claude fixture',apiKey:'local-regression-key',baseUrl:'http://127.0.0.1:'+server.address().port,model:'claude-sonnet-4-5-20250929'}).id;
+ const engine=createEngine({store,providers,runtimeAdapters:{'claude-agent-sdk':runtime},emit:event=>{events.push(event);}});
+ async function run(content){const {run}=engine.start({threadId,providerId,content,permissionMode:'manual'}),timer=setTimeout(()=>engine.cancel(run.id),15000);try{await engine.active.get(run.id)?.done;return run;}finally{clearTimeout(timer);}}
+ try{
+  const first=await run(seed),oldId=first.runtimeSessionId;assert.equal(first.status,'completed',first.error);assert.ok(oldId);
+  response='No conversation found with session ID: '+oldId; // Identical text from the model is not a resume failure.
+  const normal=await run('Continue normally.');assert.equal(normal.status,'completed',normal.error);assert.deepEqual(resumes,[undefined,oldId]);assert.equal(thread.runtimeSessions[providerId]?.sessionId,oldId);
+  const projects=path.join(configDir,'projects'),files=(await fs.readdir(projects,{recursive:true})).filter(file=>path.basename(file)===oldId+'.jsonl');
+  assert.equal(files.length,1);const transcript=path.join(projects,files[0]);
+  if(process.getuid?.()>0){
+   const projectDir=path.dirname(transcript);await fs.chmod(projectDir,0);
+   try{const inaccessible=await run('Resume while the transcript directory is inaccessible.');assert.equal(inaccessible.status,'failed');assert.match(inaccessible.error,/No conversation found with session ID/);assert.equal(thread.runtimeSessions[providerId]?.sessionId,oldId);}
+   finally{await fs.chmod(projectDir,0o700);}
+  }
+  await fs.rename(transcript,path.join(folder,'hidden.jsonl'));
+  const beforeMissing=resumes.length,missing=await run('Resume after losing the transcript.');
+  assert.equal(missing.status,'failed');assert.equal(requests.length,2);assert.deepEqual(resumes.slice(beforeMissing),[oldId]);
+  assert.equal(thread.runtimeSessions[providerId],undefined);
+  const retired=thread.runtimeSessionHistory.filter(entry=>entry.providerId===providerId);assert.equal(retired.length,1);assert.equal(retired[0].sessionId,oldId);assert.equal(retired[0].reason,'native-session-missing');
+  assert.deepEqual(events.filter(event=>event.type==='runtime.session.missing').map(event=>event.runId),[missing.id]);
+  response='Recovered public conversation.';
+  const recovered=await run('Continue from the public conversation.');assert.equal(recovered.status,'completed',recovered.error);assert.deepEqual(resumes.slice(beforeMissing),[oldId,undefined]);
+  const newId=recovered.runtimeSessionId;assert.ok(newId);assert.notEqual(newId,oldId);assert.equal(thread.runtimeSessions[providerId]?.sessionId,newId);
+  assert.equal(requests.length,3);const history=JSON.stringify(requests[2].messages);assert.ok(history.includes('迁移的公开对话历史')&&history.includes(seed)&&history.includes(reply));
+  const resumed=await run('Continue on the replacement session.');assert.equal(resumed.status,'completed',resumed.error);assert.equal(resumed.runtimeSessionId,newId);assert.equal(resumes.at(-1),newId);
+ }finally{await engine.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+});
 
 test('native session config is private and factory/options directories reject symlink aliases',async t=>{
   const folder=await workspace(t),canonical=await fs.realpath(folder),config=path.join(canonical,'private','claude'),h=harness(simple);

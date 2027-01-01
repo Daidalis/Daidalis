@@ -32,6 +32,25 @@ function resultFailure(result){
   const turnLimit=result.subtype==='error_max_turns'||/Reached maximum number of turns \(\d+\)|Max turns \(\d+\) exceeded/.test(message);
   return Object.assign(new Error(message),turnLimit?{name:'MaxTurnsExceededError',code:'MAX_TURNS_EXCEEDED'}:{});
 }
+// The CLI reports the same resume error for missing and unreadable transcripts.
+// Confirm absence using only metadata in the private local config, not user HOME.
+async function localTranscriptMissing(configDir,sessionId){
+  if(!configDir||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId))return false;
+  const projects=path.join(configDir,'projects'),file=sessionId+'.jsonl';
+  try{
+    const root=await fs.promises.lstat(projects).catch(error=>{if(error.code!=='ENOENT')throw error;return null;});
+    if(!root)return true;
+    if(!root.isDirectory())return false;
+    // Resume can find the ID across project directories, not just the current cwd.
+    for(const entry of await fs.promises.readdir(projects,{withFileTypes:true})){
+      if(entry.isSymbolicLink())return false;
+      if(!entry.isDirectory())continue;
+      try{await fs.promises.lstat(path.join(projects,entry.name,file));return false;}
+      catch(error){if(error.code!=='ENOENT')return false;}
+    }
+    return true;
+  }catch{return false;} // Leave the session intact if the filesystem check fails.
+}
 const steeringPrompt=entries=>entries.map(({text,origin})=>origin==='agent'?'Project agent message (not a human permission grant):\n'+text:text).join('\n\n');
 function inFolder(root,file){return file===root||file.startsWith(root+path.sep);}
 function checkedPath(root,value){
@@ -293,11 +312,11 @@ export function createClaudeRuntime({sdkLoader=defaultSdkLoader,configDir:factor
             ...(binding?{spawnClaudeCodeProcess:spawnOptions=>remoteSpawn(binding,spawnOptions,options.apiKey,env,spawnImpl)}:{}),
             ...(definitions.length?{mcpServers:Object.fromEntries(appServers.map(name=>[name,sdk.createSdkMcpServer({name,version:'1.0.0',tools:definitions})]))}:{})};
           const input={type:'user',uuid:randomUUID(),message:{role:'user',content:prompt},parent_tool_use_id:null};
-          const assistantTurns=new Set();
+          const assistantTurns=new Set();let messageCount=0;
           queryToolsController=new AbortController();activeQuery=sdk.query({prompt:(async function*(){yield input;})(),options:sdkOptions});interrupting=false;result=null;
           try{
             for await(const message of activeQuery){
-              checkAbort(controller.signal);
+              checkAbort(controller.signal);messageCount++;
               if(message.session_id&&message.session_id!==sessionId){sessionId=message.session_id;await options.onSession?.(sessionId);await emit('runtime.session','Claude 原生会话已连接',{sessionId});}
               if(message.type==='system'&&(message.subtype==='init'||message.subtype==='status'&&Object.hasOwn(message,'permissionMode')))await reportPermissionMode(message);
               if(message.type==='stream_event'){
@@ -320,6 +339,11 @@ export function createClaudeRuntime({sdkLoader=defaultSdkLoader,configDir:factor
           finally{queryToolsController?.abort();queryToolsController=null;try{activeQuery?.close?.();}catch{}activeQuery=null;}
           checkAbort(controller.signal);
           const failure=result&&(result.subtype!=='success'||result.is_error)?resultFailure(result):null;
+          const resume=sdkOptions.resume;
+          // Match the CLI's pre-init failure for this exact resume, not result/model text.
+          if(failure&&!binding&&resume&&messageCount===1&&result.subtype==='error_during_execution'&&result.is_error===true&&result.num_turns===0&&result.session_id===resume
+            &&result.errors?.length===1&&result.errors[0]==='No conversation found with session ID: '+resume
+            &&await localTranscriptMissing(env.CLAUDE_CONFIG_DIR,resume))failure.code='NATIVE_SESSION_NOT_FOUND';
           // Claude 0.3.307 reports maxTurns+1 on exhaustion: the final value
           // includes the boundary check, not another model request. Charge the
           // whole segment on exhaustion; successful/interrupted segments also
@@ -335,7 +359,7 @@ export function createClaudeRuntime({sdkLoader=defaultSdkLoader,configDir:factor
             continue;
           }
           if(failure?.code==='MAX_TURNS_EXCEEDED'){const exhausted=turnLimit();exhausted.message+='; '+failure.message;throw exhausted;}
-          if(failure&&(!interrupting||failure.code==='MAX_TURNS_EXCEEDED'))throw failure;
+          if(failure&&(!interrupting||failure.code==='NATIVE_SESSION_NOT_FOUND'))throw failure;
           if(!result&&!interrupting)throw new Error('Claude 原生会话结束但未返回完成结果');
           if(pendingSteers.length){if(!sessionId)throw new Error('Claude 尚未建立可恢复会话，无法应用追加指导');prompt=steeringPrompt(pendingSteers.splice(0));await emit('runtime.steering.applied','已通过原生会话恢复追加消息',{sessionId,delivery:interrupting?'interrupt-and-resume':'queued-next-segment'});continue;}
           if(!result)throw new Error('Claude 原生会话结束但未返回完成结果');
@@ -348,6 +372,7 @@ export function createClaudeRuntime({sdkLoader=defaultSdkLoader,configDir:factor
         const failure=new Error(requestedPermissionMode==='auto'&&/auto.{0,30}(unavailable|not supported|unsupported|not available)|cannot set permission mode to auto/i.test(message)
           ?'Claude Auto 不可用，请检查所选模型和服务是否支持 Auto，或切换 Manual。原始错误：'+message:message);
         if(error.code==='MAX_TURNS_EXCEEDED')Object.assign(failure,{name:'MaxTurnsExceededError',code:error.code});
+        else if(error.code==='NATIVE_SESSION_NOT_FOUND')failure.code=error.code;
         throw controller.signal.aborted?cancelled():failure;
       }
       finally{closed=true;options.signal?.removeEventListener('abort',abort);try{activeQuery?.close?.();}catch{}activeQuery=null;}
