@@ -446,7 +446,7 @@ export function createEngine({store,providers,emit,computer,engineering,engineer
     if(source==='user'){thread.automaticPaused=false;const timer=summaryTimers.get(thread.id);if(timer){clearTimeout(timer);summaryTimers.delete(thread.id);}}
     if(source==='user'){thread.lastPermissionMode=effectivePermissionMode;project.lastPermissionMode=effectivePermissionMode;delete thread.nextPermissionMode;if(thread.kind==='coordinator')project.coordinatorPermissionMode=effectivePermissionMode;}
     if(model!==undefined)thread.modelPreferences={...thread.modelPreferences,[providerId]:model};
-    const modelOrigin=store.get('runs',parentRunId||rootRunId),inheritModel=model===undefined&&source!=='user'&&source!=='auto-summary'&&modelOrigin?.providerId===providerId&&Object.hasOwn(modelOrigin,'model');
+    const modelOrigin=store.get('runs',parentRunId||rootRunId),inheritModel=model===undefined&&source==='delegated'&&modelOrigin?.providerId===providerId&&Object.hasOwn(modelOrigin,'model');
     const selectedModel=model!==undefined?model:inheritModel?modelOrigin.model:thread.modelPreferences?.[providerId];
     const runModel=isCodex?(inheritModel?modelOrigin.model:selectedModel||profile.model||null):undefined;
     if(isCodex&&inheritModel&&typeof runModel==='string'&&source==='delegated'&&!Object.hasOwn(thread.modelPreferences||{},providerId))thread.modelPreferences={...thread.modelPreferences,[providerId]:runModel};
