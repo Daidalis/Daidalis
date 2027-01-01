@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {EventEmitter} from 'node:events';
+import {PassThrough} from 'node:stream';
+import {setImmediate as protocolCheckpoint} from 'node:timers/promises';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {createStore} from '../server/store.mjs';
 import {createEngine} from '../server/engine.mjs';
+import {createCodexRuntime} from '../server/runtimes/codex.mjs';
 import {TOOL_DEFINITIONS} from '../server/tools.mjs';
 import {legacyExecutionContract,legacyToolNamespace} from '../shared/legacy-names.mjs';
 
@@ -26,7 +30,7 @@ async function fixture(t,handler,options={}){
     const store=createStore({dataDir,seed:false});
     if(!store.get('providers','api-profile'))store.add('providers',{id:'api-profile',name:'Custom Responses fixture',type:'openai-responses',baseUrl:'https://example.test/v1',model:'fixture-model'});
     const providers={getConfig:id=>structuredClone(store.get('providers',id)),list:()=>store.data.providers.map(p=>({...p,configured:true})),redact:value=>String(value),complete(){throw new Error('The engine must use the runtime adapter, never a custom inner model loop');}};
-    const engine=createEngine({store,providers,emit:e=>events.push(e),runtimeAdapters:adapters,autoResumeDebounceMs:5,runTimeoutMs:options.runTimeoutMs??5000});engines.push(engine);return {store,engine};
+    const engine=createEngine({store,providers,emit:e=>events.push(e),runtimeAdapters:{...adapters,...options.runtimeAdapters},autoResumeDebounceMs:5,runTimeoutMs:options.runTimeoutMs??5000});engines.push(engine);return {store,engine};
   }
   const initial=open(),project=initial.store.createProject({name:'Native runtime integration',resources:{maxAutoResumes:0}}),thread=initial.store.get('threads',project.coordinatorThreadId);
   t.after(async()=>{await Promise.allSettled(engines.map(e=>e.close()));await fs.rm(root,{recursive:true,force:true});});
@@ -85,6 +89,75 @@ test('Native steering is delivered to the live handle; permission changes apply 
   const {run}=h.engine.start({threadId:h.thread.id,providerId:'codex-local',content:'Hold this native turn',permissionMode:'manual'});await eventually(()=>h.calls.length===1,'native active turn');const call=h.calls[0],steered=h.engine.steer({threadId:h.thread.id,content:'Also compare fault detection',permissionMode:'auto'});await eventually(()=>steered.steering.status==='delivered','runtime steering acknowledgement');assert.match(call.steerings[0],/User steering.*fault detection/);assert.equal(run.permissionMode,'manual');assert.equal(call.options.permissionMode,'manual');assert.equal(steered.nextPermissionMode,'auto');assert.equal(steered.permissionModeEffective,'next-run');
   h.engine.cancel(run.id);await eventually(()=>!h.engine.active.has(run.id),'cancelled native turn');assert.equal(run.status,'cancelled');assert.equal(call.options.signal.aborted,true);assert.ok(h.cancellations.includes(call));assert.equal(run.result,undefined);
   await completed(h,{content:'Continue with the revised permission',permissionMode:undefined});const next=h.calls.at(-1);assert.equal(next.options.permissionMode,'auto');assert.equal(next.options.sessionId,call.sessionId);assert.deepEqual(next.options.history,[]);
+});
+
+function codexSteeringPeer(){
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),kill(){}});
+  const threadId='fixture-thread',turnId='fixture-turn',turnStarted=deferred(),firstSteer=deferred(),steers=[],interrupts=[];
+  const send=frame=>child.stdout.write(JSON.stringify(frame)+'\n');
+  const complete=(status='completed')=>send({method:'turn/completed',params:{threadId,turn:{id:turnId,status,items:[]}}});
+  child.stdin.once('finish',()=>queueMicrotask(()=>child.emit('close',0)));
+  child.stdin.on('data',chunk=>{
+    const {id,method,params}=JSON.parse(chunk);
+    const reply=result=>send({id,result});
+    switch(method){
+      case 'initialize':reply({userAgent:'fixture'});break;
+      case 'thread/start':reply({thread:{id:threadId}});break;
+      case 'turn/start':reply({turn:{id:turnId,status:'inProgress'}});turnStarted.resolve();break;
+      case 'turn/steer':
+        steers.push(params);
+        if(steers.length===1)firstSteer.resolve(error=>error?send({id,error}):reply({turnId}));
+        else reply({turnId});
+        break;
+      case 'turn/interrupt':interrupts.push(params);reply({});complete('interrupted');break;
+    }
+  });
+  const runtime=createCodexRuntime({codexPath:process.execPath,spawnImpl:()=>child});
+  const steeringRpc=text=>({threadId,expectedTurnId:turnId,input:[{type:'text',text:'User steering for this thread: '+text}]});
+  return {runtime,turnStarted:turnStarted.promise,firstSteer:firstSteer.promise,steers,interrupts,complete,steeringRpc,threadId,turnId};
+}
+
+for(const {scenario,texts,statuses,runStatus='completed'} of [
+  {scenario:'burst',texts:['first','second'],statuses:['delivered','delivered']},
+  {scenario:'sequential',texts:['first','second'],statuses:['delivered','delivered']},
+  {scenario:'rejected acknowledgement',texts:['first','second'],statuses:['interrupted','delivered']},
+  {scenario:'turn completes before acknowledgement',texts:['first'],statuses:['interrupted','interrupted']},
+  {scenario:'run cancelled before acknowledgement',texts:['first'],statuses:['cancelled','cancelled'],runStatus:'cancelled'}
+])test('Codex steering: '+scenario,{timeout:7000},async t=>{
+  const peer=codexSteeringPeer(),h=await fixture(t,undefined,{runtimeAdapters:{'codex-app-server':peer.runtime}});
+  const {run}=h.engine.start({threadId:h.thread.id,providerId:'codex-local',content:'Hold the Codex turn'});
+  const {done}=h.engine.active.get(run.id);
+  await peer.turnStarted;
+  const steer=content=>h.engine.steer({threadId:h.thread.id,content});
+  const first=steer('first'),reply=await peer.firstSteer;
+  if(scenario==='sequential'){
+    reply();
+    await protocolCheckpoint();
+    assert.equal(first.steering.status,'delivered');
+  }
+  const second=steer('second');
+  if(scenario!=='sequential'){
+    // The peer is entirely in memory; all runnable RPC promises settle before this checkpoint.
+    await protocolCheckpoint();
+    assert.deepEqual(peer.steers,[peer.steeringRpc('first')]);
+    assert.deepEqual([first.steering.status,second.steering.status],['queued','queued']);
+  }
+  if(scenario==='run cancelled before acknowledgement')h.engine.cancel(run.id);
+  else if(scenario==='turn completes before acknowledgement')peer.complete();
+  else {
+    if(scenario!=='sequential')reply(scenario==='rejected acknowledgement'?{code:-32000,message:'Steering rejected'}:undefined);
+    // No third message and no delay-based race: let the acknowledgement and any follow-up run.
+    await protocolCheckpoint();
+    peer.complete();
+  }
+  await done;
+  await protocolCheckpoint();
+  assert.deepEqual({
+    requests:peer.steers,run:run.status,steerings:[first.steering.status,second.steering.status],
+    deliveries:[first.message.metadata.delivery,second.message.metadata.delivery]
+  },{requests:texts.map(peer.steeringRpc),run:runStatus,steerings:statuses,deliveries:statuses});
+  assert.deepEqual(peer.interrupts,runStatus==='cancelled'?[{threadId:peer.threadId,turnId:peer.turnId}]:[]);
+  assert.equal(h.engine.active.has(run.id),false);
 });
 
 test('steering origin comes from recorded authorship rather than the message text',async t=>{
