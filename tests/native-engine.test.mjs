@@ -223,6 +223,45 @@ test('Workers inherit their origin run model snapshot and other providers keep i
   assert.equal(models.find(m=>m.providerId==='claude-local').model,h.store.get('providers','claude-local').model);assert.ok(h.store.data.runs.filter(r=>r.source==='delegated'&&r.providerId==='codex-local').every(r=>r.model==='origin-model'));const worker=h.store.data.threads.find(t=>t.title==='Inherited model worker');assert.equal(worker.modelPreferences['codex-local'],'origin-model');await completed(h,{threadId:worker.id,content:'Continue independently'});assert.equal(h.calls.at(-1).options.model,'origin-model');
 });
 
+for(const {label,mainModel,profileModel,clearPreference,expectedModel} of [
+  {label:'the Coordinator preference',mainModel:'main-model',profileModel:'profile-default',expectedModel:'main-model'},
+  {label:'the connection default',profileModel:'profile-default',expectedModel:'profile-default'},
+  {label:'the native default after a reset',mainModel:'main-model',profileModel:'',clearPreference:true,expectedModel:null},
+]){
+  test(`A worker report to an idle Coordinator uses ${label}`,async t=>{
+    const providerId='codex-local',assignment='Check the requirement',followup='Follow up on the requirement',progress='Report worker progress';
+    let delegated,report;
+    const h=await fixture(t,async({options})=>{
+      if(options.input==='Delegate a worker')delegated=await options.executeTool('start_thread',{task:assignment,taskKey:'check'});
+      if(options.input===followup)report=await options.executeTool('steer_thread',{threadId:h.thread.id,content:progress});
+    });
+    h.store.patch('providers',providerId,{model:profileModel});
+    const main=await completed(h,{content:'Delegate a worker',model:mainModel});
+    assert.ok(delegated?.run,delegated?.error);
+    await eventually(()=>!h.engine.active.has(delegated.run.id),'delegated run completion');
+    const worker=h.store.get('threads',delegated.thread.id);
+    assert.equal(delegated.run.model,main.run.model);
+    assert.equal(h.calls.find(c=>c.options.input===assignment)?.options.model,main.run.model);
+    assert.equal(worker.modelPreferences[providerId],main.run.model);
+
+    if(clearPreference)h.engine.setThreadModelPreference({threadId:h.thread.id,providerId,model:''});
+    const userFollowup=await completed(h,{threadId:worker.id,content:followup,model:'worker-model'});
+    assert.equal(userFollowup.run.model,'worker-model');
+    assert.equal(h.calls.find(c=>c.options.input===followup)?.options.model,'worker-model');
+    assert.ok(report?.run,report?.error);
+    await eventually(()=>!h.engine.active.has(report.run.id),'agent message run completion');
+    const reply=h.store.get('runs',report.run.id);
+    assert.equal(reply.source,'agent-message');
+    assert.equal(reply.threadId,h.thread.id);
+    assert.equal(reply.parentRunId,userFollowup.run.id);
+    assert.equal(reply.status,'completed',reply.error);
+    assert.equal(h.thread.modelPreferences?.[providerId],clearPreference?'':mainModel);
+    assert.equal(worker.modelPreferences[providerId],'worker-model');
+    assert.deepEqual({runModel:reply.model,adapterModel:h.calls.find(c=>c.options.input===progress)?.options.model},
+      {runModel:expectedModel,adapterModel:expectedModel});
+  });
+}
+
 test('Automatic result synthesis uses the main thread preference instead of a worker model',async t=>{
   const h=await fixture(t,async({options})=>{
     if(options.instructions.includes('Role: worker'))return {content:'Actual worker evidence'};
