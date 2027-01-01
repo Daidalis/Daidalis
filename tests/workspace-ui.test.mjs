@@ -9,14 +9,13 @@ test('workspace links accept project files and normalize report-relative navigat
  for(const path of ['/workspace/NOS3-other/secrets.txt','../other-project/file','models/../../outside','https://example.com','file:///private/secret','models\\a.sysml','x\0y'])assert.throws(()=>projectRelativePath(path,'/workspace/NOS3'));
 });
 
-import {workspaceFileTitle,createWorkspaceUI,preferredModelProject} from '../public/workspace-ui.mjs';
+import {workspaceFileTitle,createWorkspaceUI,workspaceJobs} from '../public/workspace-ui.mjs';
 
-test('the only conventional model entry is the default, while multiple model projects require a choice',()=>{
- const main={entryPath:'models/mission/MissionModel.sysml',sourceRoot:'models/mission',entryKind:'convention'};
- const standalone={entryPath:'models/demo.sysml',sourceRoot:null,entryKind:'file'};
- assert.equal(preferredModelProject([standalone,main]),main);
- assert.equal(preferredModelProject([standalone]),standalone);
- assert.equal(preferredModelProject([main,{...main,entryPath:'models/other/main.sysml'}]),null);
+test('job history combines native and NOS3 records without duplicating discovered FMI jobs',()=>{
+ const rows=workspaceJobs([{id:'fmi',title:'FMI'},{id:'nos3'}],[{id:'fmi',createdAt:'2026-01-01'},{id:'scad',createdAt:'2026-01-02'}]);
+ assert.deepEqual(rows.map(j=>j.id),['scad','fmi','nos3']);
+ assert.equal(rows[1].kind,'professional');
+ assert.equal(rows[1].title,'FMI');
 });
 
 test('opening the model project and then its entry file changes the browsing mode without losing dependencies',async()=>{
@@ -91,4 +90,28 @@ test('conflicted save retains the human draft and Cancel discards it without an 
 test('inline knowledge and protected files cannot enter text editing',async()=>{
  let writes=0;const ui=createWorkspaceUI({getProject:()=>({id:'p1',folderPath:'/work/one'}),getKnowledge:()=>[{id:'k',name:'knowledge.md',content:'imported'}],api:async(route,options)=>{if(options?.method==='PUT')writes++;if(route.includes('/resolve?'))return {kind:'file'};return {path:'result.json',content:'{}',type:'json',sha256:'a'.repeat(64),editable:false};}});
  ui.openKnowledge('k');assert.throws(()=>ui.beginEdit(),/只读/);await ui.openPath('engineering/professional/job/result.json',{raw:true});assert.throws(()=>ui.beginEdit(),/只读/);assert.equal(writes,0);
+});
+
+test('Library routes native files and resolved jobs to Models while raw source stays readable',async()=>{
+ const models=[],jobs=[],requests=[];
+ const ui=createWorkspaceUI({
+  getProject:()=>({id:'p',folderPath:'/work'}),
+  onModelPath:path=>models.push(path),
+  onSimulation:(id,detail)=>jobs.push([id,detail.caseId]),
+  onProfessionalJob:id=>jobs.push([id]),
+  api:async route=>{
+   requests.push(route);
+   if(route.includes('/file?'))return {content:'source'};
+   return route.endsWith('fmi.json')?{kind:'professional',jobId:'fmi'}:{kind:'simulation',jobId:'nos3',caseId:'case'};
+  }
+ });
+ for(const path of ['main.sysml','motor.mo','part.scad','net.cir'])await ui.openPath(path);
+ assert.deepEqual(models,['main.sysml','motor.mo','part.scad','net.cir']);
+ assert.equal(requests.length,0);
+ await ui.openPath('main.sysml',{line:3});
+ assert.match(requests[0],/file\?path=main.sysml/);
+ await ui.openPath('fmi.json');
+ await ui.openPath('nos3.json');
+ assert.deepEqual(jobs,[['fmi'],['nos3','case']]);
+ assert.equal(requests.length,3);
 });

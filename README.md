@@ -73,7 +73,9 @@ The source includes the following adapters and viewers. Availability is project-
 | **External MCP** | Project-scoped stdio and Streamable HTTP connections | A gateway; each professional integration still needs its own setup and validation |
 | **Documents & evidence** | Markdown, source, CSV/JSON plots and tables, bounded GeoJSON preview | Protected job evidence remains read-only |
 
-Open [Sedan.appearance.sysml](examples/electric-sedan/Sedan.appearance.sysml) in the project Library and select **实物预览**. The drawn assembly spans 4,730 × 2,140 × 1,487.5 mm. Parts `battery`, `inverter` and `motor` use the same names as the outputs of the sibling [Sedan.fmu](examples/electric-sedan/Sedan.fmu). `SedanSystem::launch` runs that 60 s pull-away, and [trajectory.csv](examples/electric-sedan/trajectory.csv) is the recorded FMPy result. [Sedan.stl](examples/electric-sedan/Sedan.stl) and [Sedan.png](examples/electric-sedan/Sedan.png) come from the same OpenSCAD job.
+Use **Overview** for conversations, files and reports. Use **Models** to edit models, inspect SysML projects and review jobs.
+
+Open [Sedan.appearance.sysml](examples/electric-sedan/Sedan.appearance.sysml) from **Overview → Library**. In **Models**, select **实物预览**. The drawn assembly spans 4,730 × 2,140 × 1,487.5 mm. Parts `battery`, `inverter` and `motor` use the same names as the outputs of the sibling [Sedan.fmu](examples/electric-sedan/Sedan.fmu). `SedanSystem::launch` runs that 60 s pull-away, and [trajectory.csv](examples/electric-sedan/trajectory.csv) is the recorded FMPy result. [Sedan.stl](examples/electric-sedan/Sedan.stl) and [Sedan.png](examples/electric-sedan/Sedan.png) come from the same OpenSCAD job.
 
 Click a solid to inspect its dimensions in millimetres and jump to the SysML declaration. In this viewer's geometry convention, `centerX/Y/Z` place an item with Z up. A `shape = "loft"` item contains cross sections along X, each with lower and upper widths and elevations. Optional lateral offsets and shoulder dimensions describe curved sides. The wheel definitions set `axis = "Y"`. Editing the model and refreshing the file regenerates the assembly.
 

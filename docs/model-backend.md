@@ -127,8 +127,8 @@ same FMU and experiment to produce `trajectory.csv`, which the professional
 result viewer renders through the existing CSV chart. A versioned execution
 receipt binds the SysML hash, FMU hash/platform, experiment, OpenSysML and FMPy
 versions, output trajectory and comparison between the analysis return and the
-trajectory's final sample. The Library simulation tab opens these jobs in the
-professional result view; it does not use the NOS3 quaternion telemetry viewer.
+trajectory's final sample. **Models → 作业记录** opens these jobs in the
+professional result view.
 
 Native FMU binaries are executable inputs, so FMI jobs use the configured Docker task runner. The FMU platform must match the task image architecture. This evidence establishes only digital execution and the declared analysis verdict; it does not establish physical correctness, HIL validation or system acceptance.
 

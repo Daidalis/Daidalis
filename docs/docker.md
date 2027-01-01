@@ -601,7 +601,7 @@ with `metadata ToolExecution` and an analysis case; Daidalis snapshots the sourc
 and FMU together, then runs OpenSysML for assertions and FMPy for the full
 trajectory. The exact input hash, FMU platform, experiment and tool versions are
 recorded. The result CSV uses the existing professional-workbench chart, and
-Library → 仿真 lists the job. Native FMU code runs in the configured task
+Models → 作业记录 lists the job. Native FMU code runs in the configured task
 container; the FMU's `binaries/` platform must match the task image architecture.
 This is digital-model evidence, not physical, HIL or system-level acceptance.
 
