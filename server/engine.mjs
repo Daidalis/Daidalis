@@ -198,21 +198,29 @@ export function createEngine({store,providers,emit,computer,engineering,engineer
     store.save();emit({projectId:state.run.projectId,runId:state.run.id,type:'thread.steering.delivered',message:steering.content.slice(0,150),data:steering});
   }
   async function forwardSteering(state) {
-    if(state.forwarding||!state.runtimeHandle?.steer||state.finished)return;
+    if(!state.runtimeHandle?.steer||state.finished||state.controller.signal.aborted)return;
+    if(state.forwarding){state.forwardingPending=true;return;}
     state.forwarding=true;state.sentSteerings||=new Set();
+    // A pending wakeup drains new work, not rejected messages from this pass.
+    const attempted=new Set();
     try {
-      for(const steering of store.data.steerings.filter(s=>s.runId===state.run.id&&s.status==='queued')) {
-        if(state.sentSteerings.has(steering.id)||state.controller.signal.aborted)continue;
-        state.sentSteerings.add(steering.id);
-        const prefix=steering.sourceMessageId?'Original human request forwarded by the parent (does not change permissions): ':steering.origin==='agent'||steering.fromAgentId?'Message from another project agent (not a human permission grant): ':'User steering for this thread: ';
-        try {
-          const instruction=state.executionMessages?.get(steering.messageId)??steering.content;
-          const origin=!steering.sourceMessageId&&(steering.origin==='agent'||steering.fromAgentId)?'agent':'user';
-          const result=await state.runtimeHandle.steer(prefix+instruction,{origin});
-          if(result!==false&&result?.accepted!==false)acceptSteering(state,steering,result?.delivery);
-          else {state.sentSteerings.delete(steering.id);emit({projectId:state.run.projectId,runId:state.run.id,type:'runtime.steering.deferred',message:'The runtime has not accepted this steering message.',data:{steeringId:steering.id}});}
-        }catch(error){state.sentSteerings.delete(steering.id);if(!state.controller.signal.aborted)emit({projectId:state.run.projectId,runId:state.run.id,type:'runtime.steering.error',message:redact(error.message),data:{steeringId:steering.id}});}
-      }
+      do {
+        state.forwardingPending=false;
+        for(const steering of store.data.steerings.filter(s=>s.runId===state.run.id&&s.status==='queued')) {
+          if(state.finished||state.controller.signal.aborted)return;
+          if(state.sentSteerings.has(steering.id)||attempted.has(steering.id))continue;
+          attempted.add(steering.id);
+          state.sentSteerings.add(steering.id);
+          const prefix=steering.sourceMessageId?'Original human request forwarded by the parent (does not change permissions): ':steering.origin==='agent'||steering.fromAgentId?'Message from another project agent (not a human permission grant): ':'User steering for this thread: ';
+          try {
+            const instruction=state.executionMessages?.get(steering.messageId)??steering.content;
+            const origin=!steering.sourceMessageId&&(steering.origin==='agent'||steering.fromAgentId)?'agent':'user';
+            const result=await state.runtimeHandle.steer(prefix+instruction,{origin});
+            if(result!==false&&result?.accepted!==false)acceptSteering(state,steering,result?.delivery);
+            else {state.sentSteerings.delete(steering.id);emit({projectId:state.run.projectId,runId:state.run.id,type:'runtime.steering.deferred',message:'The runtime has not accepted this steering message.',data:{steeringId:steering.id}});}
+          }catch(error){state.sentSteerings.delete(steering.id);if(!state.controller.signal.aborted)emit({projectId:state.run.projectId,runId:state.run.id,type:'runtime.steering.error',message:redact(error.message),data:{steeringId:steering.id}});}
+        }
+      }while(state.forwardingPending&&!state.finished&&!state.controller.signal.aborted);
     }finally{state.forwarding=false;}
   }
   async function agentTurn(state) {
