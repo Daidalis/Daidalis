@@ -3,7 +3,7 @@ import os
 import base64,hashlib,importlib.util,io,json,pathlib,resource,sys,tempfile
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 WORKER=ROOT/'vm/worker/orbit-ground-run.py'
-PIN='c7edd7901307227f2e2bda4a928c7db84925d2f8de4d7ef66665d99fa3e5ec08'
+PIN='bb39c2ea6bd527aa4d49fc0b41898b8ea5f515cf067f81471f4124a8f9a29411'
 try:
     if hashlib.sha256(WORKER.read_bytes()).hexdigest()!=PIN:raise ValueError('Ground worker differs from reviewed hash')
     spec=importlib.util.spec_from_file_location('ground_worker',WORKER);worker=importlib.util.module_from_spec(spec);spec.loader.exec_module(worker)
