@@ -91,7 +91,7 @@ jobs:
         run: sh deploy/docker/compose.sh down -v
 
   rootless-broker-amd64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       COMPOSE_PROJECT_NAME: daidalis-ci-broker
@@ -107,9 +107,23 @@ jobs:
       - name: Provision rootless Docker on the disposable CI runner
         run: |
           sudo apt-get update
-          sudo apt-get install -y uidmap dbus-user-session slirp4netns rootlesskit
+          sudo apt-get install -y uidmap dbus-user-session slirp4netns
+          # Some runner images ship the engine without the rootless setup scripts.
+          if ! command -v dockerd-rootless-setuptool.sh >/dev/null; then
+            # This package also provides rootlesskit and conflicts with Ubuntu's standalone package.
+            deb="$RUNNER_TEMP/docker-ce-rootless-extras.deb"
+            curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/dists/noble/pool/stable/amd64/docker-ce-rootless-extras_29.9.3-1~ubuntu.24.04~noble_amd64.deb -o "$deb"
+            echo "68f9c68f966b7741515c7c727bd3e4bb4d507039c6117669c44b242444963471  $deb" | sha256sum --check
+            sudo apt-get install -y --no-install-recommends "$deb"
+          fi
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          dockerd-rootless-setuptool.sh install --force
+          # Keep dockerd inside RootlessKit's network namespace. Runner engines
+          # predating detached netns support otherwise try to manage host NAT.
+          systemctl --user set-environment DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false
+          if ! dockerd-rootless-setuptool.sh install --force; then
+            journalctl --user --unit docker.service -n 50 --no-pager
+            exit 1
+          fi
           echo "DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock" >> "$GITHUB_ENV"
           echo 'DOCKER_CONTEXT=' >> "$GITHUB_ENV"
       - name: Build and start the isolated deployment
@@ -148,7 +162,7 @@ jobs:
           -e DAIDALIS_TEST_TYPES=codex-app-server,claude-agent,openai-responses
           daidalis node deploy/docker/live-repository-acceptance.mjs
       - name: Capture broker logs
-        if: failure()
+        if: failure() && hashFiles('deploy/local/broker.env') != ''
         run: docker compose --env-file deploy/local/broker.env logs --tail 100
       - name: Remove isolated CI deployment
         if: always()

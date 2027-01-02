@@ -17,7 +17,7 @@ test('container managed projects allocate unique persistent folders and still va
     const first=await create({name:'One'}),second=await create({name:'Two',folderPath:''});
     assert.equal(first.status,201);assert.equal(second.status,201);
     assert.notEqual(first.body.folderPath,second.body.folderPath);
-    assert.equal(path.dirname(first.body.folderPath),projects);
+    assert.equal(path.dirname(first.body.folderPath),await fs.realpath(projects));
     assert.equal((await create({name:'Bad',folderPath:'/'})).status,400);
     const count=(await fs.readdir(projects)).length;
     assert.equal((await create({name:''})).status,400);assert.equal((await fs.readdir(projects)).length,count);

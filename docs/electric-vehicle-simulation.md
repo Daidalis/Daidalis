@@ -1,6 +1,6 @@
 # 电动轿车起步仿真
 
-示例文件在 [examples/electric-sedan](../examples/electric-sedan)。在项目 Library 打开 `Sedan.sysml`，用同目录的 `Sedan.recorded.json` 和 `trajectory.csv` 回放。播放条拖动的是同一条 60 秒记录，指标卡、结构图、流向图和三维整车使用同一个采样时刻。外形打开 `Sedan.appearance.sysml` 的 **实物预览**。
+示例文件在 [examples/electric-sedan](../examples/electric-sedan)。在「Models → 工作台 → 切换或新建模型」中打开 `Sedan.sysml`，用同目录的 `Sedan.recorded.json` 和 `trajectory.csv` 回放。播放条拖动的是同一条 60 秒记录，指标卡、结构图、流向图和三维整车使用同一个采样时刻。外形打开 `Sedan.appearance.sysml` 的 **实物预览**。
 
 下面按这条记录看两个时刻：加速指令切到 60 kW 的 **8.0 s**，以及仿真结束 **60.0 s**。
 

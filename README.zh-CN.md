@@ -64,7 +64,9 @@ Daidalis 希望把与编程 Agent 协作的方式带到系统工程中。你可�
 | **外部 MCP** | 项目级 stdio 与 Streamable HTTP 连接 | 各专业工具仍需单独配置和验收 |
 | **文档与证据** | Markdown、源码、CSV/JSON 表格与曲线、有界 GeoJSON 预览 | 已登记的作业证据只读 |
 
-在项目 Library 打开 [Sedan.appearance.sysml](examples/electric-sedan/Sedan.appearance.sysml)，选择 **实物预览**。已绘制实体的外包尺寸是 4,730 × 2,140 × 1,487.5 mm。`battery`、`inverter`、`motor` 与同目录 [Sedan.fmu](examples/electric-sedan/Sedan.fmu) 的输出同名，`SedanSystem::launch` 跑 60 秒起步；[trajectory.csv](examples/electric-sedan/trajectory.csv) 是这份 FMU 的仿真轨迹。[Sedan.stl](examples/electric-sedan/Sedan.stl) 和 [Sedan.png](examples/electric-sedan/Sedan.png) 来自同一次 OpenSCAD 作业。
+**Overview** 用于查看对话、文件和报告。**Models** 用于编辑模型、浏览 SysML 工程和查看作业记录。
+
+从 **Overview → Library** 打开 [Sedan.appearance.sysml](examples/electric-sedan/Sedan.appearance.sysml)，在 **Models** 中选择 **实物预览**。已绘制实体的外包尺寸是 4,730 × 2,140 × 1,487.5 mm。`battery`、`inverter`、`motor` 与同目录 [Sedan.fmu](examples/electric-sedan/Sedan.fmu) 的输出同名，`SedanSystem::launch` 跑 60 秒起步；[trajectory.csv](examples/electric-sedan/trajectory.csv) 是这份 FMU 的仿真轨迹。[Sedan.stl](examples/electric-sedan/Sedan.stl) 和 [Sedan.png](examples/electric-sedan/Sedan.png) 来自同一次 OpenSCAD 作业。
 
 点选零件可查看毫米尺寸并跳到 SysML 声明。预览器用 `centerX/Y/Z` 定位零件，Z 轴向上。`shape = "loft"` 表示沿 X 轴连接一组截面，每个截面给出上下缘的宽度和高度，可再声明横向偏移和肩线。车轮定义用 `axis = "Y"` 指定车轴方向。修改模型并刷新文件即可更新整车外形。
 

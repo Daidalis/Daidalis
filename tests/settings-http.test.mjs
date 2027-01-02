@@ -66,7 +66,7 @@ test('project API validates and persists ordinary execution budgets',async t=>{
  for(const resources of [{maxRunTurns:1},{maxRunTurns:201},{maxRunTurns:2.5},{maxRunContinuations:-1},{maxRunContinuations:4}])assert.equal((await f.api(route,'PATCH',{resources})).status,400);
  for(const resources of [{commandTimeoutMs:999},{commandTimeoutMs:1800001},{commandTimeoutMs:1500.5},{runTimeoutMs:1799999},{runTimeoutMs:28800001}])assert.equal((await f.api(route,'PATCH',{resources})).status,400);
  const limits=(await f.api('/api/bootstrap')).data.capabilities.limits;
- assert.equal(limits.maxModelTurns,64);assert.equal(limits.commandTimeoutMs,300000);assert.equal(limits.runTimeoutMs,7200000);
+ assert.equal(limits.maxModelTurns,128);assert.equal(limits.commandTimeoutMs,300000);assert.equal(limits.runTimeoutMs,7200000);
  await f.restart();
  const restored=(await f.api('/api/bootstrap')).data.projects.find(p=>p.id===project.id);
  assert.equal(restored.resources.maxRunTurns,48);assert.equal(restored.resources.maxRunContinuations,2);assert.equal(restored.resources.commandTimeoutMs,600000);assert.equal(restored.resources.runTimeoutMs,14400000);

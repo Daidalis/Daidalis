@@ -26,24 +26,36 @@ export function projectRelativePath(input,folder='') {
 
 export function workspaceFileTitle(relative,artifacts,projectId,source=false){return (artifacts.find(a=>a.projectId===projectId&&a.path===relative)?.name||String(relative).split('/').at(-1))+(source?' · 原始数据':'');}
 
-export function preferredModelProject(projects=[]){
-  const entries=projects.filter(project=>project.entryKind==='convention');
-  return entries.length===1?entries[0]:entries.length===0&&projects.length===1?projects[0]:null;
+export function workspaceJobs(discovered=[],professional=[]){
+  const rows=new Map();
+  for(const job of [...discovered,...professional.map(j=>({...j,kind:'professional'}))]){
+    const id=job.id||job.jobId;
+    if(!id)continue;
+    rows.set(id,{...rows.get(id),...job});
+  }
+  return [...rows.values()].sort((a,b)=>(b.createdAt||'').localeCompare(a.createdAt||''));
 }
 
-export function createWorkspaceUI({api,getProject,getArtifacts=()=>[],getKnowledge=()=>[],onError=()=>{},onFocus=()=>{},onEditModel=()=>{},onProfessionalJob=()=>{},onAskAgent=()=>{},onOpenExternal=url=>window.open(url,'_blank','noopener,noreferrer')}={}) {
-  let projectId=null,host=null,shell=null,viewer=null,tabs=[],active='browser',section='files',listing=null,listError='',listBusy=false,folder='.',filter='',revision=0,rootDiscovery=null,contentSignature='',initialModelPending=true;
+function jobName(job){
+  const variant=typeof job.parameters?.applyProtection==='boolean'?(job.parameters.applyProtection?' · 修复版':' · 原始版'):'';
+  const operation={check:'校验',simulate:'仿真'}[job.operation]||job.operation;
+  return [job.model?.path||job.modelName||job.name||job.title||({component:'组件验证',build:'工程构建',integration:'NOS3 集成仿真'}[job.scope]||'仿真作业'),operation].filter(Boolean).join(' · ')+variant;
+}
+
+export function createWorkspaceUI({api,start='files',onModelPath,onSimulation,onBrowseFiles,getProject,getArtifacts=()=>[],getKnowledge=()=>[],onError=()=>{},onFocus=()=>{},onEditModel=()=>{},onProfessionalJob=()=>{},onAskAgent=()=>{},onOpenExternal=url=>window.open(url,'_blank','noopener,noreferrer')}={}) {
+  const modelBrowser=start==='models'||start==='simulations';
+  let projectId=null,host=null,shell=null,viewer=null,tabs=[],active='browser',section=start,listing=null,listError='',listBusy=false,folder='.',filter='',revision=0,rootDiscovery=null,contentSignature='';
   const base=()=>'/api/projects/'+encodeURIComponent(projectId)+'/workspace';
   const current=()=>tabs.find(t=>t.id===active),drafts=new Map();
   const draftKey=tab=>projectId+'::'+tab.id;
   const keepDraft=tab=>{if(tab?.edit)drafts.set(draftKey(tab),{...tab.edit,saving:false});};
-  function ensureProject(){const p=getProject();if(!p)throw Error('请先选择项目');if(p.id!==projectId){projectId=p.id;tabs=[];active='browser';folder='.';listing=null;rootDiscovery=null;listError='';listBusy=false;filter='';initialModelPending=true;revision++;}return p;}
+  function ensureProject(){const p=getProject();if(!p)throw Error('请先选择项目');if(p.id!==projectId){projectId=p.id;tabs=[];active='browser';folder='.';listing=null;rootDiscovery=null;listError='';listBusy=false;filter='';section=start;revision++;}return p;}
   function destroyViewer(){viewer?.destroy?.();viewer=null;}
   function imageUrl(path){try{return base()+'/image?path='+encodeURIComponent(projectRelativePath(path,getProject()?.folderPath));}catch{return '';}}
   function draw(){
     if(!host?.isConnected)return;
     ensureProject();destroyViewer();
-    host.innerHTML=`<section class="daidalis-workbench"><div class="workbench-tabbar" role="tablist" aria-label="打开的文件"><button role="tab" aria-selected="${active==='browser'}" data-workspace-action="browser">文件</button>${tabs.map(t=>`<span class="workbench-tab ${active===t.id?'active':''}"><button role="tab" aria-selected="${active===t.id}" data-workspace-action="tab" data-tab="${esc(t.id)}" title="${esc(t.path||t.title)}">${esc(t.title)}</button><button data-workspace-action="close-tab" data-tab="${esc(t.id)}" aria-label="关闭 ${esc(t.title)}">×</button></span>`).join('')}<span class="workbench-tab-space"></span><button data-workspace-action="focus" title="切换展开工作区" aria-label="切换展开工作区">⤢</button></div><div class="workbench-content"></div></section>`;
+    host.innerHTML=`<section class="daidalis-workbench"><div class="workbench-tabbar" ${tabs.length?'':'hidden'} role="tablist" aria-label="打开的文件"><button role="tab" aria-selected="${active==='browser'}" data-workspace-action="browser">${modelBrowser?(section==='models'?'工程目录':'作业列表'):'资料库'}</button>${tabs.map(t=>`<span class="workbench-tab ${active===t.id?'active':''}"><button role="tab" aria-selected="${active===t.id}" data-workspace-action="tab" data-tab="${esc(t.id)}" title="${esc(t.path||t.title)}">${esc(t.title)}</button><button data-workspace-action="close-tab" data-tab="${esc(t.id)}" aria-label="关闭 ${esc(t.title)}">×</button></span>`).join('')}<span class="workbench-tab-space"></span><button data-workspace-action="focus" title="切换展开工作区" aria-label="切换展开工作区">⤢</button></div><div class="workbench-content"></div></section>`;
     shell=host.firstElementChild;
     const content=shell.querySelector('.workbench-content');
     if(active==='browser'){content.innerHTML=browser();return;}
@@ -56,7 +68,7 @@ export function createWorkspaceUI({api,getProject,getArtifacts=()=>[],getKnowled
     }else if(tab.edit){
       const dirty=tab.edit.content!==tab.edit.originalContent;viewerHost.innerHTML=`<section class="workbench-document-editor"><div class="workbench-editor-state" role="status">${tab.edit.saving?'正在保存…':dirty?'有未保存的修改':'编辑文件'}</div><textarea data-workspace-editor aria-label="编辑文件内容" spellcheck="false" ${tab.edit.saving?'disabled':''}>${esc(tab.edit.content)}</textarea>${tab.edit.error?`<p role="alert" class="workbench-editor-error">${esc(tab.edit.error)}</p>`:''}</section>`;viewerHost.querySelector('[data-workspace-editor]').value=tab.edit.content;
     }else{
-      viewer=mountDocumentViewer(viewerHost,{...tab.viewerState,file:tab.file,model:tab.model?.semantic,modelContext:tab.model?.context,verification:tab.model?.verification,tab:tab.documentTab,sourceLine:tab.sourceLine,resolveImage:imageUrl,onOpenPath:(path,detail)=>openPath(path,detail).catch(onError),onBrowseFiles:root=>browseModelFiles(root).catch(onError),onOpenExternal,onTabChange:value=>{tab.documentTab=value;},onNavigationChange:value=>{tab.viewerState=value;}});
+      viewer=mountDocumentViewer(viewerHost,{...tab.viewerState,file:tab.file,model:tab.model?.semantic,modelContext:tab.model?.context,verification:tab.model?.verification,tab:tab.documentTab,sourceLine:tab.sourceLine,resolveImage:imageUrl,onOpenPath:(path,detail)=>openPath(path,detail).catch(onError),onBrowseFiles:root=>(onBrowseFiles||browseModelFiles)(root).catch(onError),onOpenExternal,onTabChange:value=>{tab.documentTab=value;},onNavigationChange:value=>{tab.viewerState=value;}});
     }
     const header=document.createElement('div');header.className='workbench-file-actions';
     header.innerHTML=`<span title="${esc(tab.path||tab.jobId)}">${esc(tab.path||tab.jobId)}${tab.file?.revision?` · ${tab.file.revision.current?'用户修订 · 未重新复核':'当前文件已变化'}`:tab.file?.registeredArtifact?' · 当前文件':''}</span>${tab.edit?button('save-file',tab.edit.saving?'保存中…':'保存',tab.edit.saving?'disabled':'')+button('cancel-edit','取消',tab.edit.saving?'disabled':''):button('reload','刷新')+(tab.file?.editable&&!tab.inline?button('edit-file','编辑'):'')+(tab.file?.revision?.id?button('file-history','修改前版本'):'')}${/(?:\.(mo|sysml|cir|scad)|\.stf\.json)$/i.test(tab.path||'')?button('edit-native','编辑与求解'):''}${tab.file?.type==='sysml'?button('verify-model',tab.verifying?'校验中…':'校验模型',tab.verifying?'disabled':''):''}${tab.kind==='simulation'?((tab.path||tab.simulation?.result?.resultPath)?button('raw-result','原始数据'):''):button('ask-file',tab.file?.type==='sysml'?'让 Agent 修改模型':'让 Agent 处理')}`;
@@ -67,12 +79,14 @@ export function createWorkspaceUI({api,getProject,getArtifacts=()=>[],getKnowled
     const discovered=rootDiscovery||listing?.discovered||{},rows=section==='models'?discovered.models||[]:section==='reports'?discovered.reports||[]:listing?.entries||[];
     const selected=filter.trim().toLowerCase(),visible=rows.filter(r=>(r.name||r.path||'').toLowerCase().includes(selected));
     const crumbs=folder==='.'?[]:folder.split('/');
-    const nav=`<div class="workbench-browser-heading"><h2>Library</h2>${button('refresh','刷新')}</div><div class="workbench-sections" role="tablist" aria-label="项目内容">${[['files','文件'],['models','SysML 模型'],['reports','报告'],['simulations','仿真'],['registered','项目资料']].map(([id,label])=>`<button role="tab" aria-selected="${section===id}" data-workspace-action="section" data-section="${id}">${label}</button>`).join('')}</div>`;
+    const controls=button('refresh','刷新')+(tabs.length?'':button('focus','⤢','aria-label="切换展开工作区"'));
+    const sections=[['files','文件'],['reports','报告'],['registered','资料与产物']];
+    const nav=`<div class="workbench-sections">${modelBrowser?`<span class="muted">${section==='models'?'选择工程查看结构和依赖':'选择作业查看结果'}</span>`:`<div role="tablist" aria-label="项目内容">${sections.map(([id,label])=>`<button role="tab" aria-selected="${section===id}" data-workspace-action="section" data-section="${id}">${label}</button>`).join('')}</div>`}<span class="workbench-tab-space"></span>${controls}</div>`;
     if(listBusy&&!listing)return nav+'<p class="workbench-loading" role="status">正在读取项目文件…</p>';
-    if(listError)return nav+`<div class="workbench-error" role="alert"><p>${esc(listError)}</p>${button('refresh','重试')}</div>`;
+    if(listError)return nav+`<div class="workbench-error" role="alert"><p>${esc(listError)}</p></div>`;
     if(section==='simulations'){
       const jobs=discovered.simulations||[];
-      return nav+`<div class="workbench-job-list">${jobs.map(j=>`<button data-workspace-action="job" data-kind="${esc(j.kind||'nos3')}" data-job="${esc(j.id||j.jobId)}"><span><strong>${esc(j.name||({component:'组件验证',build:'工程构建',integration:'NOS3 集成仿真'}[j.scope]||'仿真作业'))}</strong><small>${esc(j.id||j.jobId)}</small><small>${esc((j.completedAt||j.updatedAt||j.createdAt||'').replace('T',' ').slice(0,19))}</small></span><span class="workbench-job-status">${esc(labelStatus(j.status))} ›</span></button>`).join('')||'<p class="workbench-empty">此项目尚无仿真作业。</p>'}</div>`;
+      return nav+`<div class="workbench-job-list">${jobs.map(j=>`<button data-workspace-action="job" data-kind="${esc(j.kind||'nos3')}" data-job="${esc(j.id||j.jobId)}"><span><strong>${esc(jobName(j))}</strong><small>${esc(j.id||j.jobId)}</small><small>${esc((j.completedAt||j.updatedAt||j.createdAt||'').replace('T',' ').slice(0,19))}</small></span><span class="workbench-job-status">${esc(labelStatus(j.status))} ›</span></button>`).join('')||'<p class="workbench-empty">此项目尚无作业记录。</p>'}</div>`;
     }
     if(section==='registered'){
       const artifacts=getArtifacts().filter(a=>a.projectId===projectId),knowledge=getKnowledge();
@@ -86,12 +100,22 @@ export function createWorkspaceUI({api,getProject,getArtifacts=()=>[],getKnowled
   }
   async function loadList(){
     ensureProject();const id=projectId,request=++revision;listBusy=true;listError='';if(active==='browser')draw();
-    try{const [value,root]=await Promise.all([api(base()+'/files?path='+encodeURIComponent(folder)),folder!=='.'&&!rootDiscovery?api(base()+'/files?path=.'):null]);if(projectId!==id||request!==revision)return;listing=value;if(value.discovered||root?.discovered)rootDiscovery=value.discovered||root.discovered;if(initialModelPending&&active==='browser'){initialModelPending=false;const primary=preferredModelProject(rootDiscovery?.modelProjects);if(primary)await openModelProject(primary);}}
+    try{
+      const [value,root,jobs]=await Promise.all([
+        api(base()+'/files?path='+encodeURIComponent(folder)),
+        folder!=='.'&&!rootDiscovery?api(base()+'/files?path=.'):null,
+        section==='simulations'?api('/api/projects/'+encodeURIComponent(id)+'/professional/jobs'):null
+      ]);
+      if(projectId!==id||request!==revision)return;
+      listing=value;
+      rootDiscovery=value.discovered||root?.discovered||rootDiscovery;
+      if(jobs)rootDiscovery={...rootDiscovery,simulations:workspaceJobs(rootDiscovery?.simulations,jobs.jobs||jobs)};
+    }
     catch(e){if(projectId===id&&request===revision)listError=e.message;}
     finally{if(projectId===id&&request===revision){listBusy=false;if(active==='browser')draw();}}
   }
   async function loadTab(tab){
-    const id=projectId,route=base();tab.loading=true;tab.error='';draw();
+    const id=projectId,route=base(),container=host;tab.loading=true;tab.error='';draw();
     try{
       if(tab.kind!=='simulation'&&!tab.inline&&!tab.raw){
         // The server resolves only recorded results belonging to this project.
@@ -100,10 +124,20 @@ export function createWorkspaceUI({api,getProject,getArtifacts=()=>[],getKnowled
         try{destination=await api(route+'/resolve?path='+encodeURIComponent(tab.path));}
         catch(error){if(error.status!==404&&error.statusCode!==404)throw error;}
         if(id!==projectId||!tabs.includes(tab))return;
-        if(destination?.kind==='professional'&&!/\.stl$/i.test(tab.path||'')){await onProfessionalJob(destination.jobId);return;}
-        if(destination?.kind==='simulation'){
+        const professional=destination?.kind==='professional'&&!/\.stl$/i.test(tab.path||'');
+        if(professional||destination?.kind==='simulation'){
           if(destination.projectId&&destination.projectId!==id)throw Error('结果不属于当前项目');
           if(typeof destination.jobId!=='string'||!destination.jobId)throw Error('仿真结果缺少作业关联');
+          const redirect=professional?onProfessionalJob:onSimulation;
+          if(redirect){
+            tabs.splice(tabs.indexOf(tab),1);
+            if(active!==tab.id)return;
+            active='browser';
+            if(container!==host||getProject()?.id!==id)return;
+            draw();
+            await redirect(destination.jobId,{caseId:destination.caseId});
+            return;
+          }
           tab.kind='simulation';tab.jobId=destination.jobId;tab.caseId=destination.caseId;
         }
       }
@@ -111,13 +145,13 @@ export function createWorkspaceUI({api,getProject,getArtifacts=()=>[],getKnowled
       else if(tab.path?.match(/\.(sysml|kerml)$/i)&&!tab.raw){tab.model=await api(route+'/model?path='+encodeURIComponent(tab.path)+(tab.sourceRoot?'&sourceRoot='+encodeURIComponent(tab.sourceRoot):'')+(tab.modelView?'&mode='+tab.modelView:''));tab.file=tab.model.file;tab.sourceRoot=tab.model.context?.sourceRoot||tab.sourceRoot;tab.title=tab.model.context?.mode==='project'?tab.model.context.name:workspaceFileTitle(tab.path,getArtifacts(),id);}
       else if(!tab.inline)tab.file=await api(route+'/file?path='+encodeURIComponent(tab.path));
       if(tab.file?.editable&&!tab.edit&&drafts.has(draftKey(tab)))tab.edit={...drafts.get(draftKey(tab)),saving:false};
-    }catch(e){tab.error=e.message;}
+    }catch(e){if(tabs.includes(tab))tab.error=e.message;else if(id===projectId)onError(e);}
     finally{tab.loading=false;if(id===projectId&&tabs.includes(tab)&&active===tab.id)draw();}
   }
   async function openPath(path,{line,raw=false,view,modelView,sourceRoot,resetNavigation=false}={}){
     const artifact=/^\/api\/artifacts\/([^/]+)$/.exec(String(path));if(artifact)return openArtifact(artifact[1]);
     const p=ensureProject(),relative=projectRelativePath(path,p.folderPath),source=raw||(Number.isInteger(line)&&line>0),tabId=(source?'raw:':'file:')+relative;
-    initialModelPending=false;
+    if(onModelPath&&!source&&/\.(sysml|kerml|mo|cir|scad|stf\.json)$/i.test(relative))return onModelPath(relative,{view,modelView,sourceRoot,resetNavigation});
     let tab=tabs.find(t=>t.id===tabId),changed=false;
     if(!tab){tab={id:tabId,kind:'file',path:relative,raw:source,title:workspaceFileTitle(relative,getArtifacts(),p.id,source)};tabs.push(tab);}
     if(modelView&&modelView!==tab.modelView){tab.modelView=modelView;changed=true;}
@@ -128,7 +162,7 @@ export function createWorkspaceUI({api,getProject,getArtifacts=()=>[],getKnowled
     active=tab.id;if(!tab.file&&!tab.simulation&&!tab.loading)await loadTab(tab);else draw();
   }
   async function openModelProject(project){return openPath(project.entryPath,{modelView:project.sourceRoot?'project':'file',sourceRoot:project.sourceRoot||undefined,resetNavigation:true});}
-  async function browseModelFiles(root){ensureProject();initialModelPending=false;folder=root||'.';section='files';active='browser';listing=null;filter='';await loadList();}
+  async function browseModelFiles(root){ensureProject();folder=root||'.';section='files';active='browser';listing=null;filter='';await loadList();}
   async function openJob(jobId,{caseId}={}){
     ensureProject();let tab=tabs.find(t=>t.kind==='simulation'&&t.jobId===jobId);
     if(!tab){tab={id:'job:'+jobId,kind:'simulation',simulationKind:'nos3',jobId,title:'仿真 · '+jobId.slice(-8)};tabs.push(tab);}
@@ -190,8 +224,8 @@ export function createWorkspaceUI({api,getProject,getArtifacts=()=>[],getKnowled
       case 'cancel-edit':cancelEdit();break;
       case 'file-history':await openHistory();break;
       case 'edit-native':await onEditModel(current()?.path);break;
-      case 'browser':initialModelPending=false;active='browser';draw();if(!listing)await loadList();break;
-      case 'section':initialModelPending=false;section=el.dataset.section;filter='';active='browser';draw();if(!listing)await loadList();break;
+      case 'browser':active='browser';draw();if(!listing)await loadList();break;
+      case 'section':section=el.dataset.section;filter='';active='browser';draw();if(!listing)await loadList();break;
       case 'model-project':await openModelProject({entryPath:el.dataset.path,sourceRoot:el.dataset.modelRoot||null});break;
       case 'folder':folder=el.dataset.path;filter='';listing=null;await loadList();break;
       case 'file':await openPath(el.dataset.path,{modelView:/\.(sysml|kerml|mo|cir|scad)$/i.test(el.dataset.path)||/\.stf\.json$/i.test(el.dataset.path)?'file':undefined});break;
@@ -210,9 +244,19 @@ export function createWorkspaceUI({api,getProject,getArtifacts=()=>[],getKnowled
   }
   function input(event){if(event.target.matches('[data-workspace-editor]')){setEditContent(event.target.value);const status=host?.querySelector('.workbench-editor-state');if(status)status.textContent=current()?.edit?.content===current()?.edit?.originalContent?'编辑文件':'有未保存的修改';return;}if(!event.target.matches('[data-workspace-filter]'))return;filter=event.target.value;const start=event.target.selectionStart;draw();const next=host.querySelector('[data-workspace-filter]');next?.focus();if(next?.type!=='search')next?.setSelectionRange(start,start);}
   const controller={
-    mount(container){const previous=projectId;ensureProject();if(host!==container){host?.removeEventListener('click',act);host?.removeEventListener('input',input);destroyViewer();host=container;host.addEventListener('click',act);host.addEventListener('input',input);}if(previous!==projectId||!shell?.isConnected||!host.contains(shell))draw();const signature=JSON.stringify([projectId,getArtifacts().filter(a=>a.projectId===projectId).map(a=>[a.id,a.updatedAt]),getKnowledge().map(f=>f.id)]);if(signature!==contentSignature){contentSignature=signature;listing=null;rootDiscovery=null;}if(!listing&&!listBusy)loadList();},
-    openPath,openModelProject,openJob,openSimulationJob,openProfessionalJob,openArtifact,openKnowledge,openResult,beginEdit,setEditContent,saveEdit,cancelEdit,openHistory,editState(){ensureProject();const tab=current();return tab?.edit?{path:tab.path,...tab.edit}:null;},
-    showSection(value='files'){ensureProject();initialModelPending=false;section=value;active='browser';draw();if(!listing)loadList();},
+    mount(container){
+      const previous=projectId;ensureProject();
+      if(modelBrowser&&!host){
+        section=start;active='browser';filter='';listing=null;rootDiscovery=null;listBusy=false;
+      }
+      if(host!==container){host?.removeEventListener('click',act);host?.removeEventListener('input',input);destroyViewer();host=container;host.addEventListener('click',act);host.addEventListener('input',input);}if(previous!==projectId||!shell?.isConnected||!host.contains(shell))draw();const signature=JSON.stringify([projectId,getArtifacts().filter(a=>a.projectId===projectId).map(a=>[a.id,a.updatedAt]),getKnowledge().map(f=>f.id)]);if(signature!==contentSignature){contentSignature=signature;listing=null;rootDiscovery=null;}if(!listing&&!listBusy)loadList();},
+    browseModelFiles,openPath,openModelProject,openJob,openSimulationJob,openProfessionalJob,openArtifact,openKnowledge,openResult,beginEdit,setEditContent,saveEdit,cancelEdit,openHistory,editState(){ensureProject();const tab=current();return tab?.edit?{path:tab.path,...tab.edit}:null;},
+    showSection(value=start){
+      ensureProject();section=value;filter='';active='browser';
+      if(modelBrowser){listing=null;rootDiscovery=null;}
+      if(!listing)return loadList();
+      draw();
+    },
     detach(){destroyViewer();host?.removeEventListener('click',act);host?.removeEventListener('input',input);host=null;shell=null;},
     destroy(){revision++;destroyViewer();host?.removeEventListener('click',act);host?.removeEventListener('input',input);host=null;},
   };

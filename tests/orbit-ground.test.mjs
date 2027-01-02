@@ -119,3 +119,12 @@ test('container transport snapshots exact native evidence and rejects changed or
   assert.equal((await f.service.result({projectId:PROJECT_ONE,jobId:job.id})).integrity.verified,false);
  }finally{await f.service.close();await fs.rm(f.root,{recursive:true,force:true});}
 });
+
+test('VM and container pin the same reviewed orbit-ground worker',async()=>{
+  const worker=await fs.readFile(new URL('../vm/worker/orbit-ground-run.py',import.meta.url));
+  const expected=sha(worker);
+  const vm=await fs.readFile(new URL('../server/index.mjs',import.meta.url),'utf8');
+  const container=await fs.readFile(new URL('../deploy/runner/orbit-ground-container.py',import.meta.url),'utf8');
+  assert.equal(vm.match(/const ORBIT_GROUND_WORKER_SHA256='([a-f0-9]{64})'/)?.[1],expected);
+  assert.equal(container.match(/^PIN='([a-f0-9]{64})'/m)?.[1],expected);
+});

@@ -36,8 +36,16 @@ try{
   assert.equal((await fs.stat(path.join(one,'large.bin'))).size,13*1024*1024);
   console.log('Git, executable permissions, symlinks and large files preserved');
   let approvals=0;
-  const runtime=createToolRuntime({store:{workspace:()=>one},emit:()=>{},requestApproval:async()=>{approvals++;return false;},commandExecutor:args=>runner.command(args)});
-  const ctx={projectId:'acceptance',permissionMode:'auto'};
+  const project={id:'acceptance',resources:{commandTimeoutMs:120000}};
+  const store={
+    workspace:()=>one,
+    get:(collection,id)=>collection==='projects'&&id===project.id?project:undefined,
+  };
+  const runtime=createToolRuntime({store,emit:()=>{},requestApproval:async()=>{approvals++;return false;},commandExecutor:args=>{
+    assert.equal(args.timeoutMs,project.resources.commandTimeoutMs);
+    return runner.command(args);
+  }});
+  const ctx={projectId:project.id,permissionMode:'auto'};
   const compound=await runtime.execute('run_command',{command:'printf verified > auto-policy.txt && cat auto-policy.txt'},ctx);
   assert.equal(compound.stdout,'verified');assert.equal(approvals,0);
   for(const cmd of ['cat '+sentinel,'printf bad > '+sentinel]){

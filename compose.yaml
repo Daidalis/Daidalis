@@ -18,7 +18,6 @@ services:
     build:
       context: .
       target: application
-      entitlements: [network.host]
       args: {TOOLCHAINS: "${DAIDALIS_TOOLS-scipy,ngspice,openscad,browser,desktop,gis,freecad,scilab}", WITH_MODELICA: "${DAIDALIS_MODELICA:-1}", WITH_ORBIT42: "${DAIDALIS_ORBIT42:-1}", WITH_SYML_SIM: "${DAIDALIS_SYML_SIM:-1}"}
     user: "1000:1000"
     env_file:
