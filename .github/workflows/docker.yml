@@ -116,13 +116,10 @@ jobs:
             echo "68f9c68f966b7741515c7c727bd3e4bb4d507039c6117669c44b242444963471  $deb" | sha256sum --check
             sudo apt-get install -y --no-install-recommends "$deb"
           fi
-          # The hosted kernel denies nftables inside the user namespace.
-          # Keep bridge filtering enabled with the legacy backend on this disposable VM.
-          sudo modprobe iptable_nat
-          sudo modprobe ip6table_nat
-          sudo update-alternatives --set iptables /usr/sbin/iptables-legacy
-          sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          # Keep dockerd inside RootlessKit's network namespace. Runner engines
+          # predating detached netns support otherwise try to manage host NAT.
+          systemctl --user set-environment DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false
           if ! dockerd-rootless-setuptool.sh install --force; then
             journalctl --user --unit docker.service -n 50 --no-pager
             exit 1
