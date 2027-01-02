@@ -36,7 +36,8 @@ test('recorded evidence is labeled and is not presented as this run',()=>{
  assert.match(recorded,/data-recorded-provenance="fmu-run"/);
  assert.doesNotMatch(recorded,/留存证据|非本次运行|pm-recorded/);
  assert.match(recorded,/与 analysis 返回值一致/);
- assert.match(recorded,/通过/);
+ assert.match(recorded,/data-signal="x"/);
+ assert.doesNotMatch(recorded.match(/<article class="pm-signal-card"[^>]*>[\s\S]*?<\/article>/)[0],/通过|未判定/);
  const example=renderSimulationStage({recorded:true,provenance:'example',note:'不是已核对的 FMI 轨迹',table,source});
  assert.match(example,/data-recorded-provenance="example"/);
  assert.match(example,/>示例数据</);
@@ -54,7 +55,8 @@ test('a verified job table renders cards without calling the result a recording'
 });
 
 test('sedan flows stay readable and stacked edges keep separate lanes',()=>{
- const source=readFileSync(new URL('../examples/electric-sedan/Sedan.sysml',import.meta.url),'utf8');
+ const source=readFileSync(new URL('../examples/electric-sedan/ElectricSedan.sysml',import.meta.url),'utf8');
+ assert.deepEqual(structureFromSource(source).edges.map(edge=>edge.name),['batteryToInverter','inverterToMotor']);
  const html=renderSimulationStage({table:{columns:['time','battery','inverter'],rows:[[0,80,5.76],[1,79.8,57.6]],rowCount:2},source,checks:[]});
  const labels=[...html.matchAll(/<text data-flow-label="\d+" data-flow-lane="(\d+)" x="([\d.]+)" y="([\d.]+)">/g)].map(match=>[match[1],match[2],match[3]]);
  assert.equal(labels.length,2);
