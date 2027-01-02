@@ -91,7 +91,7 @@ jobs:
         run: sh deploy/docker/compose.sh down -v
 
   rootless-broker-amd64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       COMPOSE_PROJECT_NAME: daidalis-ci-broker
@@ -108,6 +108,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y uidmap dbus-user-session slirp4netns rootlesskit
+          # Some runner images ship the engine without the rootless setup scripts.
+          if ! command -v dockerd-rootless-setuptool.sh >/dev/null; then
+            if ! apt-cache show docker-ce-rootless-extras >/dev/null 2>&1; then
+              curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg -o "$RUNNER_TEMP/docker.asc"
+              sudo install -m 0644 "$RUNNER_TEMP/docker.asc" /etc/apt/keyrings/docker-ci.asc
+              echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker-ci.asc] https://download.docker.com/linux/ubuntu noble stable' | sudo tee /etc/apt/sources.list.d/docker-ci.list
+              sudo apt-get update
+            fi
+            sudo apt-get install -y --no-install-recommends docker-ce-rootless-extras
+          fi
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           dockerd-rootless-setuptool.sh install --force
           echo "DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock" >> "$GITHUB_ENV"
@@ -148,7 +158,7 @@ jobs:
           -e DAIDALIS_TEST_TYPES=codex-app-server,claude-agent,openai-responses
           daidalis node deploy/docker/live-repository-acceptance.mjs
       - name: Capture broker logs
-        if: failure()
+        if: failure() && hashFiles('deploy/local/broker.env') != ''
         run: docker compose --env-file deploy/local/broker.env logs --tail 100
       - name: Remove isolated CI deployment
         if: always()
