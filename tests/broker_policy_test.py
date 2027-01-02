@@ -26,10 +26,15 @@ class Policy(unittest.TestCase):
             with self.subTest(adapter=adapter), self.assertRaises(ValueError):
                 broker.validate({**request, 'adapter':adapter, 'timeoutMs':timeout})
 
-    def test_unbounded_tasks_are_rejected(self):
-        for timeout in [True, 0, -1, float('nan'), float('inf'), 60001]:
+    def test_command_deadline_is_bounded(self):
+        request = {'kind':'command','project':'project-one','command':'true'}
+        self.assertEqual(broker.validate(request)['timeoutMs'], 300000)
+        self.assertEqual(broker.validate({**request,'timeoutMs':1800000})['timeoutMs'], 1800000)
+        with self.assertRaises(ValueError):
+            broker.validate({'kind':'probe','timeoutMs':60001})
+        for timeout in [True, 0, -1, float('nan'), float('inf'), 1800001]:
             with self.subTest(timeout=timeout), self.assertRaises(ValueError):
-                broker.validate({'kind':'command','project':'project-one','command':'true','timeoutMs':timeout})
+                broker.validate({**request,'timeoutMs':timeout})
 
 
 if __name__ == '__main__':
